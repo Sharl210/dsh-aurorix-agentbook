@@ -1,6 +1,9 @@
 #!/usr/bin/env node
-// 安装期就把对应架构的后端拉下来。
-// 失败不阻塞安装：运行时还会再试一次，但那时已经在用了，用户会等。
+// 手动拉后端用：node scripts/postinstall.js
+//
+// **故意没有注册成 npm 的 postinstall**。pnpm 默认不跑依赖的 build script，
+// 注册了只会让 `dsh plugin add` 报 ERR_PNPM_IGNORED_BUILDS 并以非零码退出，
+// 明明装好了却被判成失败。后端改由运行时惰性安装兜底（空环境实测 2 秒）。
 import { ensureBackend } from '../lib/backend.js'
 
 const label = '[dsh-aurorix-agentbook]'

@@ -126,6 +126,14 @@ npm view dsh-aurorix-agentbook version   # 应该是刚发的版本
 
 ## 四、变更日志
 
+### 1.4.2（2026-12-01）
+
+- **去掉 npm 的 `postinstall`**。它是 1.1.0 加的，本意是装完就把后端拉下来；实际后果是 pnpm 默认忽略 build script，于是 `dsh plugin add` 抛 `ERR_PNPM_IGNORED_BUILDS` 并以退出码 1 结束——**包其实装好了**（`+ dsh-aurorix-agentbook@1.4.1` 已经打出来，bundles 也注册了），但 dsh 判定失败，用户看到的是"装不上"。
+- 后端只走运行时惰性安装。空环境实测 2 秒完成下载 + 建库，比让人去 `pnpm approve-builds` 好。
+- `scripts/postinstall.js` 留着但不再注册，仍可手动 `node scripts/postinstall.js` 预拉。
+
+**教训**：在 pnpm 生态里，注册 build script 的门槛比它的收益高。能用运行时兜底的，别放进 install 钩子。
+
 ### 1.4.1（2026-12-01）
 
 - **`aurorix_sh` 跨平台**：原来写死 `spawn('bash', ['-c', ...])`，Windows 上根本没 bash，工具会直接挂。现在探测：
