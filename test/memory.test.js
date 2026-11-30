@@ -4,10 +4,36 @@
 // 每个写库测试自己收尾删除；查库一律按完整标题匹配，不吃标题被改写的亏。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createTestHost } from '../../../../skills/dsh-go-plugin/kit/lib/testing.js'
 import { apply } from '../lib/index.js'
 import { createBackend } from '../lib/abook.js'
 import { splitBody } from '../lib/view.js'
+
+// 每个测试文件一个独立临时库：测试绝不能碰用户真实的 ~/AgentsBook。
+const TEST_ROOT = mkdtempSync(join(tmpdir(), 'agb-test-'))
+
+// AGB_TEST_GUARD：万一哪天有人把 root 传丢了，这句会立刻炸，而不是悄悄写进用户真实的库。
+assert.notEqual(join(TEST_ROOT), join(homedir(), 'AgentsBook'), '测试库不能是真实库')
+assert.ok(TEST_ROOT.startsWith(tmpdir()), '测试库必须在临时目录下')
+
+// 给空库塞一份基础数据：这些用例本来要验证「有数据时行为对不对」，
+// 过去靠真实库里恰好有记录，现在必须自己造，否则改一次库测试就红。
+const SEED = createBackend({ root: TEST_ROOT })
+await SEED.write({ plane: 'long_term', title: '记忆库端到端测试说明', body: '这条用来验证召回能带回记录 ID，正文里带「记忆」这个词。', readWhen: '测试召回时' })
+await SEED.write({ plane: 'long_term', title: '端到端测试用长期记录', body: '供快照全量档与检索使用。', readWhen: '测试快照时' })
+await SEED.write({ plane: 'long_term', title: '端到端测试用第三条', body: '让全量档至少有三条可排。', readWhen: '测试快照时' })
+await SEED.write({ plane: 'long_term', title: '插件安装与升级说明', body: '这条正文里带「插件」这个词，供胶囊召回测试命中。' })
+await SEED.write({ plane: 'long_term', title: '端到端测试填充四', body: '让摘要档能凑够条数。' })
+await SEED.write({ plane: 'long_term', title: '端到端测试填充五', body: '让摘要档能凑够条数。' })
+await SEED.write({ plane: 'long_term', title: '端到端测试填充六', body: '让摘要档能凑够条数。' })
+await SEED.write({ plane: 'long_term', title: '端到端测试填充七', body: '让摘要档能凑够条数。' })
+await SEED.write({ plane: 'long_term', title: '端到端测试填充八', body: '让摘要档能凑够条数。' })
+await SEED.write({ plane: 'explicit', title: '端到端测试用要点', body: '短要点，供常驻层测试使用。' })
+await SEED.vaultPut({ ident: 'e2e-test-key', purpose: '端到端测试用的保险箱条目', body: 'demo-secret-value' })
+
 
 const here = new URL('..', import.meta.url).pathname
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -15,7 +41,8 @@ const stamp = () => `${Date.now()}-${Math.floor(Math.random() * 1e6)}`
 
 async function host() {
   const h = createTestHost({ dir: here })
-  await apply(h.ctx)
+  // 必须显式传 root：不传就会退回 ~/AgentsBook，测试会写进用户真实库。
+  await apply(h.ctx, { root: TEST_ROOT })
   return h
 }
 
@@ -126,7 +153,7 @@ test('胶囊空输入不查库', async () => {
 })
 
 test('菜单记进记忆：写入后能在库里查到', async () => {
-  const backend = createBackend()
+  const backend = createBackend({ root: TEST_ROOT })
   assert.ok(backend !== undefined, '需要 abook')
   const title = `测试写入${stamp()}`
   const h = await host()
@@ -145,7 +172,7 @@ test('菜单记进记忆：写入后能在库里查到', async () => {
 })
 
 test('面板写入：存进 long_term 并可读回', async () => {
-  const backend = createBackend()
+  const backend = createBackend({ root: TEST_ROOT })
   const title = `面板写入${stamp()}`
   const h = await host()
   const res = await act(h, 'save', { values: {
@@ -182,7 +209,7 @@ test('面板写入缺标题被拦住，不落库', async () => {
 })
 
 test('点召回结果：进详情页，不复制', async () => {
-  const backend = createBackend()
+  const backend = createBackend({ root: TEST_ROOT })
   const title = `召回读取${stamp()}`
   const seeded = await seed(backend, title, 'long_term', `${title} 的正文。\n第二段内容。`)
   const h = await host()
@@ -214,7 +241,7 @@ test('点召回结果：进详情页，不复制', async () => {
 })
 
 test('详情页复制正文只复制那一条', async () => {
-  const backend = createBackend()
+  const backend = createBackend({ root: TEST_ROOT })
   const title = `详情复制${stamp()}`
   const body = `${title} 的正文，第一行。\n第二行。`
   const seeded = await seed(backend, title, 'long_term', body)
@@ -249,7 +276,7 @@ test('保险箱：列出条目但不含明文', async () => {
 })
 
 test('保险箱：点一条进详情页并显示明文', async () => {
-  const backend = createBackend()
+  const backend = createBackend({ root: TEST_ROOT })
   const ident = `e2e-vault-${stamp()}`
   const secret = `secret-${stamp()}`
   const put = await backend.vaultPut({ ident, purpose: '端到端测试写的一条凭据', body: secret })
@@ -276,12 +303,12 @@ test('保险箱：点一条进详情页并显示明文', async () => {
     feed.stop()
     h.dispose()
   } finally {
-    await createBackend().vaultRm(ident)
+    await createBackend({ root: TEST_ROOT }).vaultRm(ident)
   }
 })
 
 test('保险箱：面板写入后立刻出现在列表里', async () => {
-  const backend = createBackend()
+  const backend = createBackend({ root: TEST_ROOT })
   const ident = `e2e-add-${stamp()}`
   const h = await host()
   const feed = h.subscribe('memory-home', { sessionId: 's1' })
@@ -331,7 +358,7 @@ test('保险箱：筛选按标识与用途过滤', async () => {
 })
 
 test('保险箱：缺用途被拦住，不落库', async () => {
-  const backend = createBackend()
+  const backend = createBackend({ root: TEST_ROOT })
   const ident = `e2e-nopurpose-${stamp()}`
   const h = await host()
   const r = await h.invoke('memory-home', {

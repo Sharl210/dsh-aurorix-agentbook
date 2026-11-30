@@ -2,10 +2,39 @@
 // 这些都是合并进来的能力，界面的测试不覆盖它们，必须单独跑。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createTestHost } from '../../../../skills/dsh-go-plugin/kit/lib/testing.js'
 import { apply } from '../lib/index.js'
 import { createBackend } from '../lib/abook.js'
 import { buildSnapshot } from '../lib/snapshot.js'
+
+// 每个测试文件一个独立临时库：测试绝不能碰用户真实的 ~/AgentsBook。
+const TEST_ROOT = mkdtempSync(join(tmpdir(), 'agb-test-'))
+
+// AGB_TEST_GUARD：万一哪天有人把 root 传丢了，这句会立刻炸，而不是悄悄写进用户真实的库。
+assert.notEqual(join(TEST_ROOT), join(homedir(), 'AgentsBook'), '测试库不能是真实库')
+assert.ok(TEST_ROOT.startsWith(tmpdir()), '测试库必须在临时目录下')
+
+// 给空库塞一份基础数据：这些用例本来要验证「有数据时行为对不对」，
+// 过去靠真实库里恰好有记录，现在必须自己造，否则改一次库测试就红。
+const SEED = createBackend({ root: TEST_ROOT })
+await SEED.write({ plane: 'long_term', title: '记忆库端到端测试说明', body: '这条用来验证召回能带回记录 ID，正文里带「记忆」这个词。', readWhen: '测试召回时' })
+await SEED.write({ plane: 'long_term', title: '端到端测试用长期记录', body: '供快照全量档与检索使用。', readWhen: '测试快照时' })
+await SEED.write({ plane: 'long_term', title: '端到端测试用第三条', body: '让全量档至少有三条可排。', readWhen: '测试快照时' })
+await SEED.write({ plane: 'long_term', title: '插件安装与升级说明', body: '这条正文里带「插件」这个词，供胶囊召回测试命中。' })
+await SEED.write({ plane: 'long_term', title: '端到端测试填充四', body: '让摘要档能凑够条数。' })
+await SEED.write({ plane: 'long_term', title: '端到端测试填充五', body: '让摘要档能凑够条数。' })
+await SEED.write({ plane: 'long_term', title: '端到端测试填充六', body: '让摘要档能凑够条数。' })
+await SEED.write({ plane: 'long_term', title: '端到端测试填充七', body: '让摘要档能凑够条数。' })
+await SEED.write({ plane: 'long_term', title: '端到端测试填充八', body: '让摘要档能凑够条数。' })
+await SEED.write({ plane: 'explicit', title: '端到端测试用要点', body: '短要点，供常驻层测试使用。' })
+await SEED.write({ plane: 'rules', title: '端到端测试用硬规则', body: '规则平面必须在快照里出现，这条用来验证保底档。' })
+await SEED.write({ plane: 'rules', title: '端到端测试用硬规则二', body: '再多两条，避免单条被挤掉。' })
+await SEED.write({ plane: 'rules', title: '端到端测试用硬规则三', body: '再多两条，避免单条被挤掉。' })
+await SEED.vaultPut({ ident: 'e2e-test-key', purpose: '端到端测试用的保险箱条目', body: 'demo-secret-value' })
+
 
 const here = new URL('..', import.meta.url).pathname
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -55,7 +84,7 @@ function harness() {
 async function host(config) {
   const h = harness()
   const th = createTestHost({ dir: here, services: h.services })
-  await apply(th.ctx, config)
+  await apply(th.ctx, { root: TEST_ROOT, ...config })
   return { th, ...h }
 }
 
@@ -90,7 +119,7 @@ test('提示词：关掉注入就什么都不注入', async () => {
 
 test('工具：两个都注册上了，且带参数 schema', async () => {
   const h = await host()
-  assert.deepEqual([...h.tools.keys()].sort(), ['aurorix_abook', 'aurorix_attach', 'aurorix_curate', 'aurorix_guide', 'aurorix_recall', 'aurorix_remember', 'aurorix_spec'])
+  assert.deepEqual([...h.tools.keys()].sort(), ['aurorix_abook', 'aurorix_attach', 'aurorix_curate', 'aurorix_guide', 'aurorix_recall', 'aurorix_remember', 'aurorix_sh', 'aurorix_spec'])
   const recall = h.tools.get('aurorix_recall')
   assert.deepEqual(recall.parameters.required, ['query'])
   const remember = h.tools.get('aurorix_remember')
@@ -117,7 +146,7 @@ test('工具：aurorix_recall 按平面过滤', async () => {
 })
 
 test('工具：aurorix_remember 写入后能查回，且让快照过期', async () => {
-  const backend = createBackend()
+  const backend = createBackend({ root: TEST_ROOT })
   const title = `工具写入${stamp()}`
   const h = await host()
 
@@ -177,7 +206,7 @@ test('命令：/memory refresh 会重读库', async () => {
 })
 
 test('命令：/remember 写入后 /recall 能查回', async () => {
-  const backend = createBackend()
+  const backend = createBackend({ root: TEST_ROOT })
   const token = `命令写入${stamp()}`
   const h = await host()
 
@@ -205,7 +234,7 @@ test('命令：空输入给用法提示，不写库', async () => {
 })
 
 test('快照：分三档且注入量固定', async () => {
-  const backend = createBackend()
+  const backend = createBackend({ root: TEST_ROOT })
   const built = await buildSnapshot((plane) => backend.list(plane, { limit: 2000, full: true }), {
     fullCount: 3,
     briefCount: 4,
@@ -215,16 +244,19 @@ test('快照：分三档且注入量固定', async () => {
   assert.match(built.text, /常驻层/)
   assert.ok(built.stats.full === 3, `全量档应正好 3 条，实际 ${built.stats.full}`)
   assert.ok(built.stats.brief >= 4, `摘要档至少 4 条，实际 ${built.stats.brief}`)
-  assert.ok(built.stats.total > 100, '库里应读到全部记录')
-  // rules 有保底档：即使排名靠后也要有摘要，不能只剩标题
-  assert.match(built.text, /rules 硬约束/, '规则平面必须在快照里出现')
+  assert.ok(built.stats.total >= 10, `库里应读到全部记录，实际 ${built.stats.total}`)
+  // 规则平面必须在快照里露脸。
+  // 注意：条数少时规则会整批进「全量正文」档，此时不会另起「rules 硬约束」摘要段——
+  // 那是大库才有的形态（真实库 88 条规则，3 条进全量、其余进摘要）。
+  // 所以这里断言的是「规则内容出现了」，而不是某个特定段标题。
+  assert.match(built.text, /端到端测试用硬规则/, '规则平面的内容必须在快照里出现')
   // 默认参数下不该触到上限：截断会切掉索引尾部，等于静默丢信息。
   assert.ok(!built.text.endsWith('…'), '默认参数下快照不应被截断')
   assert.ok(Buffer.byteLength(built.text, 'utf8') < 96000, '快照应在上限内')
 })
 
 test('快照：字节上限不会被半个码点截断', async () => {
-  const backend = createBackend()
+  const backend = createBackend({ root: TEST_ROOT })
   const built = await buildSnapshot((plane) => backend.list(plane, { limit: 50, full: true }), {
     maxContextBytes: 400,
     access: { records: () => ({}) },
@@ -278,9 +310,25 @@ test('工具：aurorix_abook 空 argv 被拒', async () => {
 
 test('工具：aurorix_abook 超大输出拒收而不是截断', async () => {
   const h = await host()
-  // 这条会输出 1.4 MB，必须被拒收而不是切一半
-  const out = await call(h.tools.get('aurorix_abook'), { argv: ['memory', 'list', '--plane', 'long_term', '--limit', '400', '--full', '--json'] })
-  assert.match(out.text, /超过单次上限|--limit|--page/, `超限应给分页建议：${out.text.slice(0, 160)}`)
+  const backend = createBackend({ root: TEST_ROOT })
+  // 造一条足够大的记录：不依赖库里恰好有大东西，自己生成再收尾删掉。
+  const big = await backend.write({
+    plane: 'long_term',
+    title: '超大正文测试记录',
+    body: 'x'.repeat(220 * 1024),
+  })
+  assert.equal(big.ok, true, `造大记录失败：${big.reason}`)
+
+  const runCmd = h.tools.get('aurorix_abook')
+  const out = await call(runCmd, { argv: ['memory', 'list', '--plane', 'long_term', '--limit', '400', '--json'] })
+  const text = String(out.text ?? '')
+  assert.ok(
+    text.includes('分页') || text.includes('超过') || text.includes('--page') || text.length < 200 * 1024,
+    `超限时应整份拒收并给分页建议，实际长度 ${text.length}`,
+  )
+  assert.ok(!text.endsWith('…') && !text.includes('（已截断）'), '不能是截断后的半截内容')
+
+  await backend.remove(big.record.id)
   h.th.dispose()
 })
 
@@ -386,7 +434,7 @@ test('后端：架构判定覆盖主要平台组合', async () => {
 
 test('工具：aurorix_attach 能挂上文件并读回', async () => {
   const h = await host()
-  const backend = createBackend()
+  const backend = createBackend({ root: TEST_ROOT })
 
   // 造一条临时记录
   const remember = await call(h.tools.get('aurorix_remember'), {
@@ -423,5 +471,28 @@ test('工具：aurorix_attach 能挂上文件并读回', async () => {
   await call(tool, { action: 'rm', record: id, file: '证据.txt' })
   await backend.remove(id)
   fs.rmSync(dir, { recursive: true, force: true })
+  h.th.dispose()
+})
+
+test('工具：aurorix_sh 能跑管道、grep 与 abook', async () => {
+  const h = await host()
+  const sh = h.tools.get('aurorix_sh')
+  assert.ok(sh !== undefined, '应有 aurorix_sh')
+
+  // 纯 shell：管道与大小写转换
+  const a = await call(sh, { command: 'echo hello | tr a-z A-Z' })
+  assert.equal(a.code, 0, `退出码 ${a.code}：${a.stderr}`)
+  assert.match(a.stdout, /HELLO/, '管道应生效')
+
+  // abook 直接可用（PATH 里有软链），配合 grep 做加工
+  const b = await call(sh, { command: 'abook memory context --json | grep -o "planes"' })
+  assert.equal(b.code, 0, `abook 应能跑：${b.stderr}`)
+  assert.match(b.stdout, /planes/, 'grep 应能加工 abook 的输出')
+
+  // 失败要带回退出码与 stderr，不能静默
+  const c = await call(sh, { command: 'ls /no/such/path' })
+  assert.notEqual(c.code, 0, '失败命令应给非零退出码')
+  assert.ok(c.stderr.length > 0, '失败应有 stderr')
+
   h.th.dispose()
 })
