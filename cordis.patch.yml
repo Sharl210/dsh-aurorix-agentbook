@@ -1,0 +1,38 @@
+# 记忆库插件：界面（状态条 / 胶囊 / 消息菜单 / 面板）与宿主层
+# （提示词注入 / aurorix_recall 与 aurorix_remember 工具 / /memory 系列命令）合一。
+#
+# 配置字段（改这里，重启宿主后生效）：
+#   abookPath         abook 可执行文件绝对路径；留空则按 ~/AgentsBook/abook 与 PATH 自动找
+#   root              记忆库根；留空则不传 --root，由 abook 按程序所在目录推导
+#   injectSection     是否注入记忆协议段落
+#   injectSnapshot    是否把分层快照注入运行时上下文
+#   residentLimit     常驻层每平面最多注入多少条
+#   fullCount         衰减层里注入全量正文的条数
+#   briefCount        衰减层里注入摘要的条数
+#   indexCount        每个平面最多列多少条标题
+#   briefChars        摘要档每条取多少字
+#   decayHalfLifeDays 热度半衰期（天）；0 表示不衰减
+#   accessBoost       被用过一次的加成
+#   maxContextBytes   快照正文上限（超出按 UTF-8 边界截断）；库越大要越大，否则索引尾部会被切
+#   refreshMs         快照后台刷新最小间隔
+#   toolEnabled       是否注册 aurorix_recall / aurorix_remember
+#   commandEnabled    是否注册 /memory /remember /recall
+- insert:
+    - id: dsh-aurorix-agentbook
+      name: dsh-aurorix-agentbook
+      config:
+        abookPath: /root/AgentsBook/abook
+        root: /root/AgentsBook
+        injectSection: true
+        injectSnapshot: true
+        residentLimit: 40
+        fullCount: 6
+        briefCount: 12
+        indexCount: 120
+        briefChars: 110
+        decayHalfLifeDays: 30
+        accessBoost: 80
+        maxContextBytes: 96000
+        refreshMs: 15000
+        toolEnabled: true
+        commandEnabled: true

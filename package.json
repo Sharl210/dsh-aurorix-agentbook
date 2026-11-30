@@ -1,0 +1,96 @@
+{
+  "name": "dsh-aurorix-agentbook",
+  "version": "1.0.0",
+  "description": "dsh-aurorix-agentbook：给 dsh-go 接通 Aurorix 记忆库——原生界面（状态条/胶囊/菜单/面板/保险箱）加宿主侧提示词注入、分层快照与四个工具。",
+  "type": "module",
+  "main": "lib/index.js",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22.19",
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "记忆库",
+      "en": "Memory"
+    },
+    "icon": "book",
+    "wants": [
+      "draft",
+      "message"
+    ],
+    "contributes": {
+      "composer.strip": [
+        {
+          "id": "memory-strip",
+          "icon": "book",
+          "panel": "memory-home"
+        }
+      ],
+      "composer.actions": [
+        {
+          "id": "mem-recall",
+          "label": {
+            "zh": "查记忆",
+            "en": "Recall"
+          },
+          "icon": "search"
+        }
+      ],
+      "message.actions": [
+        {
+          "id": "mem-remember",
+          "label": {
+            "zh": "记进记忆",
+            "en": "Remember"
+          },
+          "icon": "bookmark"
+        }
+      ],
+      "panels": [
+        {
+          "id": "memory-home",
+          "title": {
+            "zh": "记忆库",
+            "en": "Memory"
+          },
+          "icon": "book",
+          "placement": [
+            "session.tab",
+            "features",
+            "chat.panel"
+          ],
+          "presentation": "sheet"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 --test-timeout=90000 test/*.test.js",
+    "check": "node ~/.dsh/skills/dsh-go-plugin/kit/bin/check.mjs . --load"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-go",
+    "dsh-go-plugin",
+    "aurorix",
+    "abook",
+    "memory",
+    "agentbook"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Sharl210/dsh-aurorix-agentbook.git"
+  },
+  "files": [
+    "lib/",
+    "cordis.patch.yml",
+    "README.md"
+  ]
+}
