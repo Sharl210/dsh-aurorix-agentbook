@@ -478,6 +478,8 @@ test('工具：aurorix_sh 能跑管道、grep 与 abook', async () => {
   const h = await host()
   const sh = h.tools.get('aurorix_sh')
   assert.ok(sh !== undefined, '应有 aurorix_sh')
+  // 不同平台 shell 语法天差地别，描述里必须写清当前是哪套，模型才不会照搬 bash。
+  assert.match(String(sh.description), /当前 shell/, '描述里要说清当前 shell 类型')
 
   // 纯 shell：管道与大小写转换
   const a = await call(sh, { command: 'echo hello | tr a-z A-Z' })
@@ -488,6 +490,10 @@ test('工具：aurorix_sh 能跑管道、grep 与 abook', async () => {
   const b = await call(sh, { command: 'abook memory context --json | grep -o "planes"' })
   assert.equal(b.code, 0, `abook 应能跑：${b.stderr}`)
   assert.match(b.stdout, /planes/, 'grep 应能加工 abook 的输出')
+
+  // shell 里的 abook 必须就是插件自己那个：PATH 只对子进程前置，不动系统环境。
+  const w = await call(sh, { command: 'command -v abook || which abook' })
+  assert.match(String(w.stdout), /dsh-aurorix-agentbook[\\/]+bin[\\/]+abook|abook\.exe/, `shell 里的 abook 应指向插件自带：${w.stdout}`)
 
   // 失败要带回退出码与 stderr，不能静默
   const c = await call(sh, { command: 'ls /no/such/path' })

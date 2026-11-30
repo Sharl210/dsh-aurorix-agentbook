@@ -126,6 +126,18 @@ npm view dsh-aurorix-agentbook version   # 应该是刚发的版本
 
 ## 四、变更日志
 
+### 1.4.1（2026-12-01）
+
+- **`aurorix_sh` 跨平台**：原来写死 `spawn('bash', ['-c', ...])`，Windows 上根本没 bash，工具会直接挂。现在探测：
+  - 非 Windows → `bash -c`
+  - Windows 且 `PSModulePath` 有值 → `powershell -NoProfile -NonInteractive -Command`
+  - Windows 其余 → `%ComSpec% /d /s /c`
+- **语法差异写进工具描述**：PowerShell 管道传对象不传文本、没有 grep；cmd 更弱。描述里按当前平台动态写一句，模型才不会照搬 bash 语法。
+- **`abook` 在任何 shell 里都能直接打**：把插件二进制所在目录**前置进子进程的 PATH**（只影响这一个子进程，不动系统环境变量）。这同时补上了 Windows 上 `linkCli` 不做软链的缺口。
+- 新增断言：描述里必须有「当前 shell」字样；shell 里 `command -v abook` 必须指向插件自带那个。
+
+**边界（如实记）**：Windows 的两个分支只做了逻辑判断，没在真 Windows 上跑过。POSIX 分支有实测。第一次有人在 Windows 上用时，先跑 `aurorix_sh` 里 `echo %OS%`（cmd）或 `$PSVersionTable`（PowerShell）确认落在哪个分支。
+
 ### 1.4.0（2026-12-01）
 
 - **`aurorix_sh`**：一条能跑完整 shell 的命令（`bash -c`），支持管道、重定向、grep、sed、jq、python 脚本。整理记忆时搜关键字、批量替换、统计都靠它，单命令的执行器不够用。`abook` 已在 PATH 里，直接打就行。输出超 200KB 整份拒收；超时上限 5 分钟。
