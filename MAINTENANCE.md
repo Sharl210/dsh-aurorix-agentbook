@@ -126,6 +126,22 @@ npm view dsh-aurorix-agentbook version   # 应该是刚发的版本
 
 ## 四、变更日志
 
+### 1.3.0（2026-12-01）
+
+- **开箱即用**：全新机器装完插件就能用，不需要 agent 补任何环境。空白 HOME 实测 2 秒走完「下载后端 → 建库 → 可读写」。
+- **自动建库**：`ensureLibrary()` 在第一次调用时检查 `~/AgentsBook`。没有库就建六平面最小骨架（marker + `planes/*/records` + `vault/`）。已有库不动；发现老式两层结构（`canonical/` 或 `Global.md`）也不动，留给显式迁移。
+- **库根不再写死**：配置里的 `root` 默认空 → 代码取 `~/AgentsBook`。之前写死 `/root/AgentsBook`，换个用户名就错。
+
+**关键坑：不要用 `abook init` 建六平面库**
+
+`init` 建的是老的两层结构（`canonical/`、`candidate/`、`Global.md`）。先 `init` 再放 marker 会直接报错：
+
+```
+INTEGRITY: 六平面布局混入旧模型标记: <root>/canonical
+```
+
+六平面库只认最小骨架：`abook.memory.layout.v1` + `planes/{六个平面}/records` + `planes/tombstones` + `vault/`。`init` 在这些目录都不存在的空目录上也帮不上忙，它的产出和六平面互斥。
+
 ### 1.2.0（2026-12-01）
 
 - **附件（文件域）**：新增 `aurorix_attach` 工具，`list/add/get/rm/path/sync/refs` 七个动作。之前只有 guide 里的命令说明，模型得自己拼 argv；现在有参数面。默认复制、`move` 才搬、50MB 要 `force`，三条不变量写进工具描述。

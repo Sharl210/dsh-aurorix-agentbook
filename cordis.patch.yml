@@ -24,7 +24,7 @@
       name: dsh-aurorix-agentbook
       config:
         abookPath: ''
-        root: /root/AgentsBook
+        root: ''
         home: ''
         autoInstall: true
         injectSection: true
