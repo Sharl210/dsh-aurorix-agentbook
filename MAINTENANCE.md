@@ -74,6 +74,10 @@ Node 在 proot / Termux 里 `process.platform` 仍然是 `linux`，光看它分�
 
 为什么两条都要：postinstall 在某些包管理器下会被跳过（pnpm 默认不跑 build script），只靠它会出现"装好了但没后端"；只靠运行时又会让第一次操作等下载。两条都留，谁成谁算。
 
+**实测（2026-12-01）**：`pnpm add dsh-aurorix-agentbook@1.1.0` 明确报 `ERR_PNPM_IGNORED_BUILDS: Ignored build scripts`，postinstall 没有执行。这次是惰性安装兜住的——cache 里已有后端所以没暴露问题，但换成全新机器就是「装完没后端」的现场。结论不变：惰性安装是主路径，postinstall 只是加速。
+
+要让 postinstall 生效，得 `pnpm approve-builds`，或在 profile 的 `pnpm-workspace.yaml` 里把包名加进 `onlyBuiltDependencies`。这属于用户选择，插件不该强制。
+
 ### 装错了怎么看出来
 
 `/memory backend` 直接打印后端路径与 `abook version` 的原始输出。`abook version` 会自报 `(android/aarch64)` 这类平台标记，对不对一眼就能看见。
