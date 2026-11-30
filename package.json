@@ -1,6 +1,6 @@
 {
   "name": "dsh-aurorix-agentbook",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "dsh-aurorix-agentbook：给 dsh-go 接通 Aurorix 记忆库——原生界面（状态条/胶囊/菜单/面板/保险箱）加宿主侧提示词注入、分层快照与四个工具。",
   "type": "module",
   "main": "lib/index.js",
@@ -93,6 +93,7 @@
     "lib/",
     "scripts/",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "CLI.md"
   ]
 }

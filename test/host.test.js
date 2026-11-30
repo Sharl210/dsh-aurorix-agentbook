@@ -90,7 +90,7 @@ test('提示词：关掉注入就什么都不注入', async () => {
 
 test('工具：两个都注册上了，且带参数 schema', async () => {
   const h = await host()
-  assert.deepEqual([...h.tools.keys()].sort(), ['aurorix_abook', 'aurorix_curate', 'aurorix_guide', 'aurorix_recall', 'aurorix_remember', 'aurorix_spec'])
+  assert.deepEqual([...h.tools.keys()].sort(), ['aurorix_abook', 'aurorix_attach', 'aurorix_curate', 'aurorix_guide', 'aurorix_recall', 'aurorix_remember', 'aurorix_spec'])
   const recall = h.tools.get('aurorix_recall')
   assert.deepEqual(recall.parameters.required, ['query'])
   const remember = h.tools.get('aurorix_remember')
@@ -382,4 +382,46 @@ test('后端：架构判定覆盖主要平台组合', async () => {
   assert.equal(assetName('darwin', 'arm64', false), 'abook-aarch64-apple-darwin')
   assert.equal(assetName('win32', 'x64', false), 'abook-x86_64-pc-windows-gnullvm.exe')
   assert.equal(assetName('linux', 's390x', false), undefined, '没覆盖的组合要返回 undefined，不猜')
+})
+
+test('工具：aurorix_attach 能挂上文件并读回', async () => {
+  const h = await host()
+  const backend = createBackend()
+
+  // 造一条临时记录
+  const remember = await call(h.tools.get('aurorix_remember'), {
+    plane: 'episodic',
+    title: `attach 工具自检${stamp()}`,
+    content: '临时记录，稍后删除。',
+  })
+  const id = remember.id
+  assert.ok(typeof id === 'string' && id !== '', `应拿到记录 ID：${remember.text}`)
+
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'attach-'))
+  const file = path.join(dir, '证据.txt')
+  fs.writeFileSync(file, '附件内容')
+
+  const tool = h.tools.get('aurorix_attach')
+  assert.ok(tool !== undefined, '应有 aurorix_attach')
+
+  const added = await call(tool, { action: 'add', record: id, file, name: '证据.txt' })
+  assert.equal(added.ok, true, `挂附件失败：${added.text}`)
+  assert.match(added.text, /1附件|已加入/, '应报告加了几件')
+
+  const listed = await call(tool, { action: 'list', record: id })
+  assert.equal(listed.ok, true, `列附件失败：${listed.text}`)
+  assert.match(listed.text, /证据\.txt/, '清单里应看到附件名')
+
+  const got = await call(tool, { action: 'get', record: id, file: '证据.txt' })
+  assert.equal(got.ok, true, `取路径失败：${got.text}`)
+  assert.match(got.text, /-refs[\\/]证据\.txt/, 'get 应返回绝对路径')
+
+  // 清理：删附件、删记录、删临时目录
+  await call(tool, { action: 'rm', record: id, file: '证据.txt' })
+  await backend.remove(id)
+  fs.rmSync(dir, { recursive: true, force: true })
+  h.th.dispose()
 })

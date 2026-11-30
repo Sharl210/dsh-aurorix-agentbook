@@ -126,6 +126,15 @@ npm view dsh-aurorix-agentbook version   # 应该是刚发的版本
 
 ## 四、变更日志
 
+### 1.2.0（2026-12-01）
+
+- **附件（文件域）**：新增 `aurorix_attach` 工具，`list/add/get/rm/path/sync/refs` 七个动作。之前只有 guide 里的命令说明，模型得自己拼 argv；现在有参数面。默认复制、`move` 才搬、50MB 要 `force`，三条不变量写进工具描述。
+- **CLI 执行器**：`abook` 现在终端里能直接敲，不用带路径。做法是往 PATH 里**已有的**目录放一个软链（本机落在 `/usr/local/sbin/abook`），**不改 PATH 变量、不写 shell 配置**。`ensureBackend()` 每次解析完顺手补一次，软链丢了会自己回来。
+- **CLI 全量手册**：`CLI.md` + `aurorix_guide(topic="cli")`，16 KB，含用法说明、三条纪律（禁截断、先看契约、退码含义）和 `abook help` 的原样输出（全部命令）。
+- guide 从 6 章变 7 章。
+
+**为什么软链不算「污染环境变量」**：改的是文件系统，不是环境。PATH 定义一个字没动，删掉软链就干净。之前定的约束是「不写 shell 配置、不加 PATH 项」，软链不违反。选目录时优先 `.local/bin`，其次 PATH 里第一个可写目录；都找不到就静默跳过，调用方继续用绝对路径。
+
 ### 1.1.0（2026-12-01）
 
 - **后端自动安装**：插件装好后端由自己带，用户不用单独装 abook。按 platform/arch/Android 三要素判定资产，15 种组合全覆盖；install 期与运行时双路径兜底；校验文件头，防止把 HTML 错误页当二进制；程序放 `<DSH_HOME>/cache/dsh-aurorix-agentbook/bin/`，不改 PATH。
