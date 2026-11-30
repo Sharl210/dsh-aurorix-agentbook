@@ -90,7 +90,7 @@ test('提示词：关掉注入就什么都不注入', async () => {
 
 test('工具：两个都注册上了，且带参数 schema', async () => {
   const h = await host()
-  assert.deepEqual([...h.tools.keys()].sort(), ['aurorix_abook', 'aurorix_guide', 'aurorix_recall', 'aurorix_remember', 'aurorix_spec'])
+  assert.deepEqual([...h.tools.keys()].sort(), ['aurorix_abook', 'aurorix_curate', 'aurorix_guide', 'aurorix_recall', 'aurorix_remember', 'aurorix_spec'])
   const recall = h.tools.get('aurorix_recall')
   assert.deepEqual(recall.parameters.required, ['query'])
   const remember = h.tools.get('aurorix_remember')
@@ -358,4 +358,28 @@ test('手册：被删的约束在插件里都有对应物', async () => {
   assert.match(text, /禁自行安装/, '失败处置必须写明不许自己装')
   assert.match(text, /aurorix_guide/, '应指路完整手册')
   h.th.dispose()
+})
+
+test('工具：aurorix_curate 给出整理范式', async () => {
+  const h = await host()
+  const tool = h.tools.get('aurorix_curate')
+  assert.ok(tool !== undefined, '应有 aurorix_curate')
+  const out = await call(tool, {})
+  // 必须覆盖：触发条件、三阶段、命令、安全边界、验收
+  for (const kw of ['什么时候该整理', '整理前必须先读完', '阶段一', '阶段二', '阶段三', '具体命令', '安全边界', '验收']) {
+    assert.match(out.text, new RegExp(kw), `手册应包含「${kw}」`)
+  }
+  assert.match(out.text, /memory merge|move_plane/, '应给出具体命令')
+  assert.match(out.text, /软删|可恢复/, '应说明删除走软删')
+  h.th.dispose()
+})
+
+test('后端：架构判定覆盖主要平台组合', async () => {
+  const { assetName } = await import('../lib/backend.js')
+  assert.equal(assetName('linux', 'arm64', true), 'abook-aarch64-linux-android')
+  assert.equal(assetName('linux', 'arm64', false), 'abook-aarch64-unknown-linux-musl')
+  assert.equal(assetName('linux', 'x64', false), 'abook-x86_64-unknown-linux-musl')
+  assert.equal(assetName('darwin', 'arm64', false), 'abook-aarch64-apple-darwin')
+  assert.equal(assetName('win32', 'x64', false), 'abook-x86_64-pc-windows-gnullvm.exe')
+  assert.equal(assetName('linux', 's390x', false), undefined, '没覆盖的组合要返回 undefined，不猜')
 })

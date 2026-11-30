@@ -1,0 +1,156 @@
+# 维护文档
+
+这个仓库同时维护两样东西：**dsh-go 插件**（本项目）和它依赖的**记忆库后端 abook**（[Sharl210/abook](https://github.com/Sharl210/abook)）。
+两者是前后端关系：插件负责界面、提示词、工具；abook 负责真正读写记忆库。任何一个要改，另一边跟着看。
+
+每次发版、每次重大决策都记在下面。写清楚「为什么」比写「改了什么」重要——半年后回来看，改了什么 git log 有，为什么没有。
+
+---
+
+## 一、两个东西的边界
+
+| | 插件（本仓库） | abook（[上游](https://github.com/Sharl210/abook)） |
+|---|---|---|
+| 是什么 | dsh-go 的原生插件 + 宿主侧工具 | 单文件静态二进制，记忆库的全部实现 |
+| 在哪 | npm `dsh-aurorix-agentbook` | GitHub Releases |
+| 管什么 | 界面、提示词注入、快照、工具、命令 | 记录读写、七个平面、附件、凭据保险箱、规范库 |
+| 谁维护 | 本仓库 | 本仓库关联维护（见下） |
+
+**abook 的改动会直接影响插件**：命令面变了、输出格式变了、`describe` 契约变了，插件就得跟。所以改 abook 时要在下面的决策记录里写一行，注明插件是否需要同步。
+
+---
+
+## 二、安装时怎么选二进制
+
+这是最容易出错的一步：选错架构，用户拿到的是"装上了但跑不起来"。
+
+### 判定顺序
+
+写死在 `lib/backend.js` 的 `assetName()`，输入是三样：`process.platform`、`process.arch`、是不是 Android。
+
+```
+platform  arch      Android?   → release 资产
+─────────────────────────────────────────────────────────────
+linux     arm64     yes        abook-aarch64-linux-android
+linux     arm64     no         abook-aarch64-unknown-linux-musl
+linux     x64       yes        abook-x86_64-linux-android
+linux     x64       no         abook-x86_64-unknown-linux-musl
+linux     arm(v7)   yes        abook-armv7-linux-androideabi
+linux     arm(v7)   no         abook-armv7-unknown-linux-musleabihf
+linux     ia32      yes        abook-i686-linux-android
+linux     ia32      no         abook-i686-unknown-linux-musl
+linux     riscv64   —          abook-riscv64gc-unknown-linux-gnu
+linux     loong64   —          abook-loongarch64-unknown-linux-gnu
+darwin    arm64     —          abook-aarch64-apple-darwin
+darwin    x64       —          abook-x86_64-apple-darwin
+win32     x64       —          abook-x86_64-pc-windows-gnullvm.exe
+win32     arm64     —          abook-aarch64-pc-windows-gnullvm.exe
+win32     ia32      —          abook-i686-pc-windows-gnullvm.exe
+其他组合                       没有构建 → 报 unsupported-platform，不猜
+```
+
+### 怎么判断「是不是 Android」
+
+Node 在 proot / Termux 里 `process.platform` 仍然是 `linux`，光看它分不出 Android 和普通 Linux。判据按顺序：
+
+1. `process.env.ANDROID_ROOT` 或 `process.env.ANDROID_DATA` 存在 → Android
+2. `/system/build.prop` 存在 → Android
+3. 否则按普通 Linux
+
+两个都判不出来时才走 musl 构建（静态链接，glibc 和 musl 系统都能跑）。
+
+### 三条约束
+
+- **不改 PATH**：不写 shell 配置、不加 PATH 项、不装 `/usr/local/bin`。
+- **不装系统目录**：二进制只放 `<DSH_HOME>/cache/dsh-aurorix-agentbook/bin/`，删掉插件就干净。
+- **程序与数据分离**：二进制在 cache，记忆库本体仍在 `~/AgentsBook`。换插件版本不动用户数据。
+
+### 什么时候装
+
+两条路径，一条快一条稳：
+
+1. **install 期**（`scripts/postinstall.js`）：装完立刻按判定下载。失败**不阻塞安装**，只打警告。
+2. **首次使用期**（`lib/backend.js` 的 `ensureBackend()`）：真正要调 abook 时再检查一次，缺了就补。
+
+为什么两条都要：postinstall 在某些包管理器下会被跳过（pnpm 默认不跑 build script），只靠它会出现"装好了但没后端"；只靠运行时又会让第一次操作等下载。两条都留，谁成谁算。
+
+### 装错了怎么看出来
+
+`/memory backend` 直接打印后端路径与 `abook version` 的原始输出。`abook version` 会自报 `(android/aarch64)` 这类平台标记，对不对一眼就能看见。
+
+### 失败分类
+
+| `err.code` | 含义 | 怎么办 |
+|---|---|---|
+| `configured-missing` | 配置里的 `abookPath` 不存在 | 改配置或清空它 |
+| `unsupported-platform` | 该平台没有构建 | 装 Go 自编，或换机器 |
+| `catalog-failed` | 查最新版本失败 | 网络/限流，重试 |
+| `network` / `download-failed` | 下载失败 | 检查网络，必要时手动放二进制 |
+| `bad-download` | 下载到的不是可执行文件 | 多半是代理返回 HTML，换网络重试 |
+
+---
+
+## 三、版本与发布
+
+发版 = 三件事一起做，漏一件就会出现"npm 上是新的、GitHub 上是旧的"。
+
+```sh
+# 1. 改版本号（不建议手改 package.json，用 npm 的）
+npm version patch|minor|major --no-git-tag-version
+
+# 2. 测试 + 检查器
+npm test
+node ~/.dsh/skills/dsh-go-plugin/kit/bin/check.mjs . --load
+
+# 3. 发 npm
+npm publish --registry=https://registry.npmjs.org/
+
+# 4. 推 GitHub
+git add -A && git commit -m "vX.Y.Z: <一句话>"
+git push
+```
+
+**发完必须核一遍**，npm 的第一次"成功提示"不可信：
+
+```sh
+npm view dsh-aurorix-agentbook version   # 应该是刚发的版本
+```
+
+踩过的坑：首次发布时 npm 建了个 `0.0.0-stage` 占位版本，`latest` 标签还指着它，终端却显示 `+ pkg@1.0.0`。修法 `npm dist-tag add <pkg>@<ver> latest`。同一个版本号不能重发，会 409。
+
+---
+
+## 四、变更日志
+
+### 1.1.0（2026-12-01）
+
+- **后端自动安装**：插件装好后端由自己带，用户不用单独装 abook。按 platform/arch/Android 三要素判定资产，15 种组合全覆盖；install 期与运行时双路径兜底；校验文件头，防止把 HTML 错误页当二进制；程序放 `<DSH_HOME>/cache/dsh-aurorix-agentbook/bin/`，不改 PATH。
+- **程序与数据分离**：二进制不再固定 `~/AgentsBook/abook`，记忆库本体路径不变。
+- **`/memory backend`**：显示当前后端路径与 `abook version` 原始输出，用来核架构判定。
+- 后端不可用时不再让插件崩，调用返回可读原因。
+
+### 1.0.0（2026-12-01）
+
+首个公开发布版。界面（状态条/胶囊/菜单/面板/保险箱）+ 宿主层（提示词注入、分层快照、四个工具、三个斜杠命令）合一。
+
+---
+
+## 五、决策记录
+
+**2026-12-01 · 为什么插件要自带后端**
+
+用户只有一个诉求：装上插件就能用。让人先装 Go 二进制、再配路径、再确认版本，这三步每一步都能劝退。所以后端由插件管，用户看到的是"装了个插件"。
+
+代价是我们得维护平台判定矩阵，且每次 abook 发新版要考虑是否同步资产名。这个代价我们自己承担，不转给用户。
+
+**2026-12-01 · 为什么用惰性安装 + postinstall 双路径**
+
+pnpm 默认不执行依赖的 build script，只靠 postinstall 会出现"装完没后端"；只靠运行时又让首次操作等下载。两条都留，哪条生效都行，且失败不阻塞。
+
+**2026-12-01 · 为什么二进制不放 `~/AgentsBook`**
+
+那个目录是用户数据，会被备份、会跟着用户迁移。程序放进去会让"备份记忆库"变成"备份一个 2 MB 的二进制"，也容易在换平台时留下错架构的旧文件。cache 目录天然可丢。
+
+**2026-12-01 · 为什么记忆库仍固定在 `~/AgentsBook`**
+
+程序可以随便放，数据不能。用户迁移设备、备份、用别的工具读，都依赖这个路径稳定。插件显式传 `--root`，不依赖 abook 从程序位置推导——程序现在在 cache 里，推导必然错。

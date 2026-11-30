@@ -372,11 +372,17 @@ test('正文切块：块拼起来等于原文，不吞换行', () => {
   assert.equal(r.shown, source.length)
 })
 
-test('abook 不存在时不崩，状态条给提示', async () => {
+test('后端不可用时不崩，调用返回可读原因', async () => {
+  // 惰性安装之后：createBackend 总返回对象，失败延到第一次调用，而且不抛异常。
+  // 这里把三条来源全部堵死：ABOOK_BIN 指空、插件目录用不存在的 home、关掉自动下载。
   const saved = process.env.ABOOK_BIN
   process.env.ABOOK_BIN = '/nonexistent/abook'
   try {
-    assert.equal(createBackend(), undefined, '找不到时应返回 undefined')
+    const backend = createBackend({ home: '/tmp/no-such-dsh-home', autoInstall: false })
+    assert.ok(backend !== undefined, 'createBackend 不该返回 undefined')
+    const ctx = await backend.context()
+    assert.equal(ctx.ok, false, '后端不可用时 context 应返回 ok:false')
+    assert.match(String(ctx.reason), /abookPath|不存在|不可用|未安装/, `原因应可读，实际：${ctx.reason}`)
   } finally {
     if (saved === undefined) delete process.env.ABOOK_BIN
     else process.env.ABOOK_BIN = saved
