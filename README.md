@@ -16,6 +16,7 @@
 | 工具 `aurorix_recall` | AI 自己按话题检索记忆 |
 | 工具 `aurorix_remember` | AI 自己写入记忆 |
 | 命令 `/memory` `/remember` `/recall` | 手动查状态、存一句话、检索 |
+| 工具 `aurorix_abook` | 跑 abook 的全部子命令；`["capability"]` 取按用途分组的能力地图 |
 
 ## 每轮自动带上的东西
 
@@ -38,6 +39,24 @@
 - 查库、写库、解密单条凭据都放在延后结果里（最多 20 秒），不占点按的 3 秒窗口。
 - 写入后立刻回读条数并清空草稿，避免重复提交同一条。
 - 宿主没有 `systemPrompt` / `tools` / `commands` 时，对应那块就不装，界面照常工作。
+
+## 让模型用得出全部能力
+
+`abook` 有 85 个命令，光把名单摆出去，模型看到 `promote`、`txn`、`staging` 并不知道各管什么，
+就会去猜名字——`attach sync` 这种写法看着合理，其实子命令只有 `list/add/get/rm/path/check`。
+
+所以插件内置了一张**能力地图**，按「你想干什么」分组，每条一句人话加关键参数位，
+注入给模型的协议段落里写清三层现取：
+
+| 入口 | 拿到什么 |
+|---|---|
+| `aurorix_abook({argv:["capability"]})` | 按用途分组的能力地图；带 `group` 只看一组 |
+| `aurorix_abook({argv:["describe",命令]})` | 单条契约：用法、参数面、是否分页、是否支持 JSON |
+| `aurorix_abook({argv:["commands"]})` | 当前二进制支持的全部命令名 |
+| `aurorix_abook({argv:["drift"]})` | 地图与二进制对账：谁多了、谁少了 |
+
+`drift` 是给升级用的：换后端版本后跑一次，地图里写了但二进制没有的命令、以及二进制新增
+却没写进地图的命令，都会列出来。测过与 1.8.243 零漂移。
 
 ## 配置
 

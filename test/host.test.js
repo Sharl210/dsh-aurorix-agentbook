@@ -586,3 +586,45 @@ test('工具：aurorix_attach 拒绝带 .. 或绝对路径的记录名', async (
   }
   h.th.dispose?.()
 })
+
+test('工具：能力地图按用途分组，且与当前二进制不漂移', async () => {
+  const h = await host()
+  const tool = h.tools.get('aurorix_abook')
+  const all = await call(tool, { argv: ['capability'] })
+  assert.equal(all.code, 0)
+  assert.match(all.text, /abook 能力地图/)
+  // 每组都要在
+  for (const group of ['读：了解库与单条内容', '附件（文件域）', '凭据保险箱', '维护：查健康、对账、修复']) {
+    assert.match(all.text, new RegExp(group.replace(/[()（）]/g, '.')), `地图缺分组：${group}`)
+  }
+  // 只看一组
+  const attachGroup = await call(tool, { argv: ['capability'], group: '附件' })
+  assert.match(attachGroup.text, /attach add/)
+  assert.doesNotMatch(attachGroup.text, /vault put/, '只要一组时不该带别的组')
+  const bad = await call(tool, { argv: ['capability'], group: '没这个组' })
+  assert.match(bad.text, /没有名为/)
+
+  // attach 的真实子命令只有五个；地图里写了不存在的子命令会被 drift 抓出来
+  const drift = await call(tool, { argv: ['drift'] })
+  assert.equal(drift.code, 0, `能力地图与二进制漂移了：${drift.text}`)
+  assert.match(drift.text, /地图有、二进制没有：无/)
+  assert.match(drift.text, /二进制有、地图没写：无/)
+  h.th.dispose?.()
+})
+
+test('工具：aurorix_guide 能取到能力地图，注入手册写明三层现取', async () => {
+  const h = await host()
+  const guide = h.tools.get('aurorix_guide')
+  const index = await call(guide, {})
+  assert.match(index.text, /capability/, '目录里要有能力地图这一章')
+  const map = await call(guide, { topic: 'capability' })
+  assert.match(map.text, /abook 能力地图/)
+  assert.match(map.text, /attach add/, '地图要写清 attach 的真实参数位')
+
+  // 注入给模型的协议段必须告诉它三层现取，而不是让它猜命令名
+  const manual = h.sections.map((s) => s.text?.() ?? '').join('\n')
+  assert.match(manual, /\["capability"\]/, '手册要给出能力地图入口')
+  assert.match(manual, /\["describe"/, '手册要给出单条契约入口')
+  assert.match(manual, /attach sync/, '手册要点明 attach 不存在 sync 这个坑')
+  h.th.dispose?.()
+})
