@@ -565,3 +565,37 @@ test('长正文：末尾追加不受单页上限限制', async () => {
   await drop(backend, seeded)
   h.dispose()
 })
+
+test('原生面板密度：平面两列并排，七项信息一条不少', async () => {
+  const { memoryView, memoryData } = await import('../lib/view.js')
+  const caps = { locale: 'zh-CN', components: ['textField', 'form', 'select'] }
+  const state = {
+    ok: true, total: 561,
+    planes: { soul: 7, rules: 88, profile: 6, explicit: 25, long_term: 329, episodic: 106 },
+    hasCredentialPlane: true, query: '', hits: [], vault: { items: [], query: '', loaded: true },
+  }
+  const data = memoryData(state, caps)
+
+  // 7 项压成 4 行：6 个普通平面两两成行，凭据平面单独一行且右半留空
+  assert.equal(data.planeGrid.length, 4, `平面网格应为 4 行，实际 ${data.planeGrid.length}`)
+  assert.deepEqual(data.planeGrid[0], ['自身原则', '7', '硬规则', '88'])
+  assert.deepEqual(data.planeGrid[3], ['凭据库', '独立保险箱', '', ''], '凭据平面单数时右半格留空，不补假数据')
+
+  // 信息不许丢：七个平面名与条数都得在网格里
+  const flat = data.planeGrid.flat().join(' ')
+  for (const name of ['自身原则', '硬规则', '用户画像', '明确要点', '长期事实', '事件记录', '凭据库']) {
+    assert.ok(flat.includes(name), `平面 ${name} 不能因为并排而丢失`)
+  }
+  for (const n of ['7', '88', '6', '25', '329', '106']) {
+    assert.ok(flat.includes(n), `条数 ${n} 不能丢`)
+  }
+
+  const view = memoryView(state, caps)
+  const types = []
+  const walk = (n) => { if (!n) return; if (n.type) types.push(n.type); (n.children || []).forEach(walk) }
+  walk(view)
+  // 原来两个 metric 各占一行，现在合并成一个：总数当主数字，平面数做说明
+  assert.equal(types.filter((t) => t === 'metric').length, 1, '只留一个指标块')
+  assert.match(String(data.planeSummary), /7 个平面/, '平面数改成说明文字，不做成第二块')
+  assert.equal(view.style.gap, 'M', '顶层间距从 L 收到 M')
+})

@@ -442,3 +442,45 @@ test('Web search 透传 searchLoose，页面据此注明放宽口径', async () 
   assert.match(html, /s\.searchLoose === true/, '页面要读 searchLoose')
   assert.match(html, /任意一词|任一词/, '页面要说明这是放宽后的口径')
 })
+
+test('Web 首屏密度：平面两列并排、只留一个主数字', async () => {
+  const { pageHtml } = await import('../lib/web.js')
+  const html = pageHtml('zh-CN')
+  const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)?.[1]
+
+  // 两个大数字各占一整行是首屏最铺张的一段：合并成一个 stat 块
+  assert.doesNotMatch(html, /rowline/, '两个大数字行应合并')
+  assert.equal((html.match(/class="stat"/g) || []).length, 1, '只留一个主数字块')
+
+  const elements = new Map()
+  const element = (id) => {
+    if (!elements.has(id)) elements.set(id, {
+      id, value: '', textContent: '', innerHTML: '', style: {}, handlers: {},
+      classList: { add() {}, remove() {} },
+      addEventListener(type, fn) { this.handlers[type] = fn },
+      querySelectorAll() { return [] },
+    })
+    return elements.get(id)
+  }
+  const fetchStub = async (url) => {
+    const pathname = new URL(String(url), 'http://127.0.0.1').pathname
+    const data = pathname.endsWith('/state')
+      ? { planes: { soul:7, rules:88, profile:6, explicit:25, long_term:329, episodic:106 }, total: 561, hasCredentialPlane: true, hits: [] }
+      : pathname.endsWith('/vault-list') ? { items: [] } : {}
+    return new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  new Function('document', 'fetch', 'alert', script)({ getElementById: element }, fetchStub, () => {})
+  await new Promise((r) => setImmediate(r))
+
+  const table = element('ptable').innerHTML
+  // 6 个普通平面 + 1 个凭据平面 = 7 项，两列并排后 4 行
+  assert.equal((table.match(/<tr>/g) || []).length, 4, `平面表应压到 4 行，实际：${table}`)
+  assert.match(table, /class="pn"/, '应为两列并排的单元格')
+  // 信息不许丢：七个平面都要在
+  for (const name of ['自身原则', '硬规则', '用户画像', '明确要点', '长期事实', '事件记录', '凭据库']) {
+    assert.match(table, new RegExp(name), `平面 ${name} 不能因为并排而丢失`)
+  }
+  // 平面数从独占一行改成说明文字
+  assert.match(element('planeCount').textContent, /7 个平面/, '平面数应作为说明文字与总数同排')
+  assert.equal(String(element('total').textContent), '561', '总数字仍在')
+})
