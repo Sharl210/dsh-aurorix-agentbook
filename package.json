@@ -1,12 +1,18 @@
 {
   "name": "dsh-aurorix-agentbook",
-  "version": "1.8.6",
-  "description": "dsh-aurorix-agentbook：给 dsh-go 接通 Aurorix 记忆库——原生界面（状态条/胶囊/菜单/面板/保险箱）加宿主侧提示词注入、分层快照与四个工具。",
+  "version": "1.9.0",
+  "description": "dsh-aurorix-agentbook：给 dsh-go 与 Harness Web 接通 Aurorix 记忆库——原生界面（状态条/胶囊/菜单/面板/保险箱）与 Web 顶栏槽位面板，加宿主侧提示词注入、分层快照与八个工具。",
   "type": "module",
   "main": "lib/index.js",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
     }
   },
   "engines": {
@@ -94,5 +100,10 @@
     "cordis.patch.yml",
     "README.md",
     "CLI.md"
-  ]
+  ],
+  "exports": {
+    "./client": {
+      "default": "./lib/client.js"
+    }
+  }
 }

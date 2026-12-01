@@ -126,31 +126,6 @@ test('页面响应有安全响应头，生成的脚本语法有效且使用绝�
   assert.equal(response.headers['cache-control'], 'no-store')
 })
 
-test('网页入口挂在右上角那组按钮里，按位置找锚点而不依赖类名', async () => {
-  const { floatButtonScript } = await import('../lib/web.js')
-  const script = floatButtonScript('/aurorix', '记忆库')
-
-  // 入口在右上角：按几何位置找锚点，不查类名也不查 nav
-  assert.match(script, /getBoundingClientRect/, '要靠几何位置定位锚点')
-  assert.match(script, /r\.top > 90/, '只取页面顶部那一条')
-  assert.match(script, /\(window\.innerWidth \|\| 0\) \* 0\.5/, '只取右半边')
-  assert.doesNotMatch(script, /querySelector\('\.(_|ds-|css-)/, '不能依赖宿主的哈希类名')
-
-  // 插到锚点旁边并沿用宿主样式；宿主重渲染掉了要补回去
-  assert.match(script, /insertBefore\(entry, anchor\.nextSibling/, '应插在最右按钮之后，与宿主按钮同组')
-  assert.match(script, /cloneNode\(true\)/, '克隆锚点以沿用宿主尺寸与 hover')
-  assert.match(script, /MutationObserver/, '宿主重渲染后要补回')
-
-  // 找不到锚点时不能把入口弄丢
-  assert.match(script, /ax-fab-fallback/, '要有兜底定位')
-
-  // 面板本体
-  assert.match(script, /iframe/, '面板用 iframe 装，样式互不污染')
-  assert.match(script, /frame\.src = HREF/, '首次打开才加载')
-  assert.match(script, /Escape/, '要能按 Esc 关掉')
-
-  new Function(script) // 语法必须有效
-})
 
 test('Web state 返回真实计数和记录；后端失败不能伪装成空库', async () => {
   const backend = makeBackend()
@@ -485,72 +460,54 @@ test('Web 首屏密度：平面两列并排、只留一个主数字', async () =
   assert.equal(String(element('total').textContent), '561', '总数字仍在')
 })
 
-test('入口注入监听挂在 webCtx 上：宿主在 webServer 层 emit，挂在别处收不到', async () => {
-  const { attachWeb } = await import('../lib/web.js')
+test('顶栏入口走宿主槽位，不再往 index.html 注入脚本', async () => {
+  const { readFileSync } = await import('node:fs')
+  const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const web = readFileSync(new URL('../lib/web.js', import.meta.url), 'utf8')
 
-  // 两条独立的监听总线：ctx 一条、webCtx 一条。宿主是在 webServer 这一层 emit 的，
-  // 所以只有挂在 webCtx 上的监听能收到。之前挂在 ctx 上，注入就永远不生效。
-  const bus = () => {
-    const handlers = []
-    return {
-      on(event, fn) { handlers.push({ event, fn }); return () => {} },
-      emit(event, ...args) { for (const h of handlers) if (h.event === event) h.fn(...args) },
-      count(event) { return handlers.filter((h) => h.event === event).length },
-    }
-  }
-  const rootBus = bus()
-  const webBus = bus()
+  // 宿主为插件提供了 conversation.session.header.utilities —— 分享按钮就挂在同一个槽里。
+  // 用槽位注册，位置由宿主决定；按几何坐标猜锚点已经删掉了。
+  assert.match(client, /conversation\.session\.header\.utilities/, '要注册到宿主的顶栏槽位')
+  assert.match(client, /ctx\.slots\.inject\(/, '先声明槽位归属')
+  assert.match(client, /ctx\.slots\.register\(/, '再注册组件')
+  assert.match(client, /order:\s*20/, '排在分享按钮（order 30）前面，落在它左手边')
 
-  const effect = (fn) => { const off = fn(); return typeof off === 'function' ? off : () => {} }
-  const ctx = {
-    on: rootBus.on, emit: rootBus.emit,
-    effect,
-    inject(deps, cb) { cb({ ...ctx, on: webBus.on, emit: webBus.emit, effect, webServer: { register: () => () => {} }, connection: { requestRejection: () => undefined } }) },
-  }
+  // 旧的 DOM 注入路径必须清干净：留着会有两个按钮
+  assert.doesNotMatch(web, /floatButtonScript/, '不再生成注入脚本')
+  assert.doesNotMatch(web, /webserver\/index-inject/, '不再监听 index 注入事件')
+  assert.doesNotMatch(client, /getBoundingClientRect/, '不再靠几何位置找锚点')
+  assert.doesNotMatch(client, /cloneNode/, '不再克隆宿主按钮')
 
-  attachWeb(ctx, { backend: { async context() { return { ok: true, total: 0 } } } })
-
-  // 模拟宿主渲染 index.html 时的那次 emit
-  const table = []
-  webBus.emit('webserver/index-inject', table)
-  assert.equal(table.length, 1, `入口注入要能收到宿主的 emit，实际收到 ${table.length} 条`)
-  assert.equal(table[0].kind, 'script')
-  assert.equal(table[0].placement, 'body-end')
-  assert.match(String(table[0].text), /AURORIX_ENTRY/, '注入内容要是入口脚本')
-
-  // 挂在根 ctx 上就是那条坏路径：如果哪天有人改回去，这条断言会拦住
-  const wrong = []
-  rootBus.emit('webserver/index-inject', wrong)
-  assert.equal(rootBus.count('webserver/index-inject'), 0, '不该在根 ctx 上再挂一份（会和 webCtx 重复注入）')
+  // 面板仍是同一个页面：宿主槽位只负责入口，内容走 iframe
+  assert.match(client, /src:\s*PANEL_PATH/, '面板用 iframe 装载 /aurorix/')
+  assert.match(client, /PANEL_PATH\s*=\s*"\/aurorix\/"/, '指向插件自己的页面')
+  assert.match(client, /Escape/, '要能按 Esc 关掉')
 })
 
-test('入口脚本自报到达阶段：出问题时分得清「没注入」和「挂不上」', async () => {
-  const { floatButtonScript } = await import('../lib/web.js')
-  const script = floatButtonScript('/aurorix', '记忆库')
+test('顶栏入口只用宿主真实存在的令牌，不写死主题色', async () => {
+  const { readFileSync } = await import('node:fs')
+  const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 
-  // 脚本一进来就写阶段，宿主页面可以用 data-aurorix-stage 直接看出来
-  assert.match(script, /data-aurorix-stage/, '要写到达标记')
-  assert.match(script, /note\('script'\)/, '先标脚本已到')
-  assert.match(script, /mounted-anchored|mounted-fallback/, '挂载后要标是挂到锚点还是退路')
+  // --dsl-alias-* 在宿主里不存在：写错不会报错，只会静默落到硬编码浅色，
+  // 浅色主题下就成了白底白字。宿主主题插件定义的是 --dsw-alias-*。
+  assert.doesNotMatch(client, /--dsl-alias-/, '--dsl-alias-* 在宿主里不存在')
+  assert.match(client, /--dsw-alias-label-primary/, '文字色用宿主真实的 label-primary')
+  assert.match(client, /--dsw-alias-bg-layer-2/, '面板底色用 bg-layer-2')
+  assert.match(client, /--dsw-radius-panel/, '圆角用宿主的 radius-panel')
 
-  // 阶段标记要在挂载之前就写上：如果挂载抛错，至少能知道脚本已经进来了
-  assert.ok(script.indexOf("note('script')") < script.indexOf('function mount'), '先标到达，再谈挂载')
+  // 拿不到令牌时跟随宿主，而不是跟随某个硬编码颜色
+  assert.match(client, /var\(--dsw-alias-label-primary,\s*inherit\)/, '文字色要继承宿主')
+  assert.doesNotMatch(client, /#e9efee/i, '不要写死近白色文字')
+  assert.doesNotMatch(client, /#0d1110/i, '不要写死深色底')
 })
 
-test('入口样式只用宿主真实存在的令牌，不写死主题色', async () => {
-  const { floatButtonScript } = await import('../lib/web.js')
-  const script = floatButtonScript('/aurorix', '记忆库')
+test('packages 声明了浏览器侧入口，宿主才会加载 lib/client.js', async () => {
+  const { readFileSync } = await import('node:fs')
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 
-  // 宿主 CSS 里定义的是 --dsw-alias-*；--dsl-alias-* 一个都不存在。
-  // 写错不会报错，只会静默落到硬编码的浅色值——浅色主题下就是白底白字。
-  assert.doesNotMatch(script, /--dsl-alias-/, '--dsl-alias-* 在宿主里不存在，用了必然失效')
-  assert.match(script, /--dsw-alias-label-primary/, '文字色要用宿主真实的 label-primary')
-  assert.match(script, /--dsw-alias-bg-layer-2/, '面板底色要用宿主的 bg-layer-2')
-
-  // 不能有近白色的兜底值：主题深浅由宿主决定，写死就会有一半主题看不见
-  assert.doesNotMatch(script, /#e9efee/i, '不要写死近白色文字')
-  assert.doesNotMatch(script, /#0d1110/i, '不要写死深色底')
-
-  // 文字色要有 inherit 兜底：拿不到令牌时跟随宿主，而不是跟随某个硬编码值
-  assert.match(script, /var\(--dsw-alias-label-primary,\s*inherit\)/, '拿不到令牌时应继承宿主颜色')
+  // 没有 exports["./client"] + dsh.client，宿主根本不会把这个模块送到浏览器，
+  // 槽位注册代码写了也不会执行——这正是之前入口一直不出现的结构性原因。
+  assert.equal(pkg.exports?.['./client']?.default, './lib/client.js', 'exports 要指向客户端入口')
+  assert.equal(pkg.dsh?.client?.platform, 'web', 'dsh.client.platform 必填')
+  assert.ok(Array.isArray(pkg.dsh.client.inject), 'dsh.client.inject 要声明依赖的客户端包')
 })
