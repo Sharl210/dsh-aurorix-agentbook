@@ -1,0 +1,390 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { Readable } from 'node:stream'
+import { createServer } from 'node:http'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createBackend } from '../lib/abook.js'
+import { createWebHandler, pageHtml } from '../lib/web.js'
+
+const PREFIX = '/aurorix'
+const VALID_COOKIE = 'dsh-session=valid'
+
+function makeBackend(overrides = {}) {
+  const calls = { context: 0, list: 0, search: 0, vaultList: 0, read: 0, vaultGet: 0, write: 0, update: 0, vaultPut: 0 }
+  const backend = {
+    async context() { calls.context++; return { ok: true, total: 3, planes: { soul: 1, rules: 1, explicit: 1 } } },
+    async list(plane, options) {
+      calls.list++
+      return { ok: true, items: [{ id: 'M-1', title: '默认条目', plane, preview: '正文摘要' }] }
+    },
+    async search(query, limit) {
+      calls.search++
+      return { ok: true, total: 1, items: [{ id: 'M-2', title: '<img src=x onerror=alert(1)>', plane: 'long_term', preview: '匹配正文' }] }
+    },
+    async vaultList() { calls.vaultList++; return { ok: true, items: [{ ident: 'demo', purpose: '测试用途', bytes: 9, body: 'must-not-escape' }] } },
+    async read(id) { calls.read++; return { ok: true, record: { id, title: '读取条目', plane: 'explicit', content: '正文', read_when: '测试', revision: 2 } } },
+    async vaultGet(ident) { calls.vaultGet++; return { ok: true, record: { ident, purpose: '用途', body: '测试密文' } } },
+    async write(value) { calls.write++; return { ok: true, record: { id: 'M-new', ...value } } },
+    async update(value) { calls.update++; return { ok: true, record: { ...value, plane: 'explicit', content: value.body, read_when: value.readWhen, revision: value.revision + 1 } } },
+    async vaultPut(value) { calls.vaultPut++; return { ok: true } },
+    calls,
+    ...overrides,
+  }
+  return backend
+}
+
+function makeConnection() {
+  const calls = []
+  return {
+    calls,
+    requestRejection(req) {
+      calls.push({ host: req.headers?.host, origin: req.headers?.origin, cookie: req.headers?.cookie })
+      if (req.headers?.['sec-fetch-site'] === 'cross-site') return 403
+      const origin = req.headers?.origin
+      if (origin && origin !== 'http://127.0.0.1:3080') return 403
+      return req.headers?.cookie === VALID_COOKIE ? undefined : 401
+    },
+  }
+}
+
+function makeRequest(path, { method = 'GET', body, headers = {} } = {}) {
+  const bytes = body === undefined ? Buffer.alloc(0) : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))
+  const req = Readable.from(bytes.length === 0 ? [] : [bytes])
+  req.url = path
+  req.method = method
+  req.headers = {
+    host: '127.0.0.1:3080',
+    cookie: VALID_COOKIE,
+    ...(body === undefined ? {} : { 'content-type': 'application/json', 'content-length': String(bytes.length) }),
+    ...headers,
+  }
+  return req
+}
+
+function makeResponse() {
+  return {
+    statusCode: 0,
+    headers: {},
+    body: '',
+    writeHead(status, headers = {}) { this.statusCode = status; Object.assign(this.headers, headers); return this },
+    end(value = '') { this.body = Buffer.isBuffer(value) ? value.toString('utf8') : String(value); this.ended = true },
+  }
+}
+
+async function call(handler, req) {
+  const res = makeResponse()
+  await handler(req, res)
+  return res
+}
+
+test('Web 未授权和跨站请求在触及记忆库前被拒', async () => {
+  const backend = makeBackend()
+  const connection = makeConnection()
+  const handler = createWebHandler({ backend, connection })
+
+  const page = await call(handler, makeRequest(`${PREFIX}/`, { headers: { cookie: '' } }))
+  assert.equal(page.statusCode, 401)
+  const api = await call(handler, makeRequest(`${PREFIX}/api/search`, { method: 'POST', body: { query: 'x' }, headers: { cookie: '', origin: 'http://evil.example' } }))
+  assert.equal(api.statusCode, 403)
+  assert.equal(backend.calls.context + backend.calls.search, 0, '未授权请求不能触发库读取')
+  assert.match(page.headers['cache-control'], /no-store/)
+})
+
+test('入口无尾斜杠时重定向到规范地址', async () => {
+  const handler = createWebHandler({ backend: makeBackend(), connection: makeConnection() })
+  const r = await call(handler, makeRequest(PREFIX))
+  assert.equal(r.statusCode, 308)
+  assert.equal(r.headers.location, `${PREFIX}/`)
+})
+
+test('页面响应有安全响应头，生成的脚本语法有效且使用绝对 API 路径', async () => {
+  const html = pageHtml('zh-CN')
+  assert.match(html, /fetch\('\/aurorix\/api\//)
+  assert.doesNotMatch(html, /fetch\('api\//, '不能依赖页面当前 URL 是否带尾斜杠')
+  const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  assert.doesNotThrow(() => new Function(script))
+  assert.doesNotMatch(script, /T\.(total|hits|vaultCount)\s*\(/, '格式函数不能依赖 JSON 丢失的函数字段')
+
+  const handler = createWebHandler({ backend: makeBackend(), connection: makeConnection() })
+  const response = await call(handler, makeRequest(`${PREFIX}/`))
+  assert.equal(response.statusCode, 200)
+  const servedHtml = response.body
+  const nonce = response.headers['content-security-policy'].match(/script-src 'nonce-([^']+)'/)?.[1]
+  assert.ok(nonce, '响应 CSP 应含随机 script nonce')
+  assert.ok(servedHtml.includes(`<script nonce="${nonce}">`), 'HTML 脚本 nonce 必须与 CSP 相同')
+  assert.ok(servedHtml.includes(`<style nonce="${nonce}">`), 'HTML 样式 nonce 必须与 CSP 相同')
+  assert.doesNotMatch(servedHtml, /<script(?! nonce=)/, '不能有无 nonce 的 inline script')
+  assert.doesNotMatch(servedHtml, /\sstyle=/, '页面不能使用 inline style 属性')
+  assert.equal(response.headers['x-frame-options'], 'DENY')
+  assert.equal(response.headers['cache-control'], 'no-store')
+})
+
+test('Web state 返回真实计数和记录；后端失败不能伪装成空库', async () => {
+  const backend = makeBackend()
+  const handler = createWebHandler({ backend, connection: makeConnection() })
+  const ok = await call(handler, makeRequest(`${PREFIX}/api/state`))
+  assert.equal(ok.statusCode, 200)
+  const data = JSON.parse(ok.body)
+  assert.equal(data.total, 3)
+  assert.equal(data.hits[0].id, 'M-1')
+
+  const failed = createWebHandler({
+    backend: makeBackend({ async context() { return { ok: false, reason: 'context broken' } } }),
+    connection: makeConnection(),
+  })
+  const err = await call(failed, makeRequest(`${PREFIX}/api/state`))
+  assert.equal(err.statusCode, 200)
+  assert.equal(JSON.parse(err.body).total, undefined)
+  assert.match(JSON.parse(err.body).statsError, /context broken/)
+})
+
+test('Web search 返回命中和总数，查询失败显示错误而非零命中', async () => {
+  const backend = makeBackend()
+  const handler = createWebHandler({ backend, connection: makeConnection() })
+  const good = await call(handler, makeRequest(`${PREFIX}/api/search`, { method: 'POST', body: { query: '检索词' } }))
+  assert.equal(good.statusCode, 200)
+  const data = JSON.parse(good.body)
+  assert.equal(data.ok, true)
+  assert.equal(data.searchTotal, 1)
+  assert.equal(data.hits[0].title, '<img src=x onerror=alert(1)>')
+
+  const failed = createWebHandler({
+    backend: makeBackend({ async search() { return { ok: false, reason: 'abook search failed' } } }),
+    connection: makeConnection(),
+  })
+  const err = await call(failed, makeRequest(`${PREFIX}/api/search`, { method: 'POST', body: { query: 'x' } }))
+  assert.equal(err.statusCode, 502)
+  assert.match(JSON.parse(err.body).reason, /search failed/)
+})
+
+test('Web search 限制 query 类型和长度，错误请求不访问后端', async () => {
+  const backend = makeBackend()
+  const handler = createWebHandler({ backend, connection: makeConnection() })
+  const badType = await call(handler, makeRequest(`${PREFIX}/api/search`, { method: 'POST', body: { query: 3 } }))
+  assert.equal(badType.statusCode, 400)
+  const long = await call(handler, makeRequest(`${PREFIX}/api/search`, { method: 'POST', body: { query: 'x'.repeat(121) } }))
+  assert.equal(long.statusCode, 400)
+  assert.equal(backend.calls.search, 0)
+})
+
+test('Web API 拒绝非 JSON、无效 JSON 和超大请求体', async () => {
+  const handler = createWebHandler({ backend: makeBackend(), connection: makeConnection() })
+  const type = await call(handler, makeRequest(`${PREFIX}/api/search`, { method: 'POST', body: '{}', headers: { 'content-type': 'text/plain' } }))
+  assert.equal(type.statusCode, 415)
+  const malformed = await call(handler, makeRequest(`${PREFIX}/api/search`, { method: 'POST', body: '{' }))
+  assert.equal(malformed.statusCode, 400)
+  const huge = await call(handler, makeRequest(`${PREFIX}/api/search`, { method: 'POST', body: undefined, headers: { 'content-type': 'application/json', 'content-length': String(1024 * 1024 + 1) } }))
+  assert.equal(huge.statusCode, 413)
+})
+
+test('Web vault 列表不回传明文，查询失败为显式错误', async () => {
+  const backend = makeBackend()
+  const handler = createWebHandler({ backend, connection: makeConnection() })
+  const r = await call(handler, makeRequest(`${PREFIX}/api/vault-list`, { method: 'POST', body: { query: 'demo' } }))
+  assert.equal(r.statusCode, 200)
+  assert.equal(r.body.includes('must-not-escape'), false)
+  assert.deepEqual(JSON.parse(r.body).items.map((x) => x.ident), ['demo'])
+
+  const failed = createWebHandler({ backend: makeBackend({ async vaultList() { return { ok: false, reason: 'vault unavailable' } } }), connection: makeConnection() })
+  const err = await call(failed, makeRequest(`${PREFIX}/api/vault-list`, { method: 'POST', body: {} }))
+  assert.equal(err.statusCode, 502)
+  assert.match(JSON.parse(err.body).reason, /vault unavailable/)
+})
+
+test('Web 写入拒绝非法平面与超长正文，成功才调 backend', async () => {
+  const backend = makeBackend()
+  const handler = createWebHandler({ backend, connection: makeConnection() })
+  const invalidPlane = await call(handler, makeRequest(`${PREFIX}/api/write`, { method: 'POST', body: { plane: '../vault', title: 'x', body: 'x' } }))
+  assert.equal(invalidPlane.statusCode, 400)
+  const oversize = await call(handler, makeRequest(`${PREFIX}/api/write`, { method: 'POST', body: { plane: 'explicit', title: 'x', body: 'x'.repeat(200_001) } }))
+  assert.equal(oversize.statusCode, 400)
+  // 长记录不能被拦：库里真实存在七千多字的正文。
+  assert.equal(backend.calls.write, 0, '被拒的请求不该碰后端')
+  // 长记录不能被拦：库里真实存在七千多字的正文。
+  const long = await call(handler, makeRequest(`${PREFIX}/api/write`, { method: 'POST', body: { plane: 'explicit', title: '长正文', body: 'x'.repeat(9000) } }))
+  assert.equal(long.statusCode, 200, '长正文应写入成功')
+  const valid = await call(handler, makeRequest(`${PREFIX}/api/write`, { method: 'POST', body: { plane: 'explicit', title: 'ok', body: 'text' } }))
+  assert.equal(valid.statusCode, 200)
+  assert.equal(JSON.parse(valid.body).record.id, 'M-new')
+  assert.equal(backend.calls.write, 2, '两次有效写入都应到达后端')
+})
+
+test('Web 编辑提交版本号并将冲突清楚返回', async () => {
+  const backend = makeBackend()
+  const handler = createWebHandler({ backend, connection: makeConnection() })
+  const success = await call(handler, makeRequest(`${PREFIX}/api/save`, { method: 'POST', body: { id: 'M-1', title: 'new', body: 'body', readWhen: 'when', revision: 2 } }))
+  assert.equal(success.statusCode, 200)
+  assert.equal(backend.calls.update, 1)
+  assert.equal(JSON.parse(success.body).detail.revision, 3)
+
+  const conflict = createWebHandler({ backend: makeBackend({ async update() { return { ok: false, reason: 'revision conflict' } } }), connection: makeConnection() })
+  const failed = await call(conflict, makeRequest(`${PREFIX}/api/save`, { method: 'POST', body: { id: 'M-1', title: 'new', body: 'body', readWhen: '', revision: 2 } }))
+  assert.equal(failed.statusCode, 409)
+  assert.match(JSON.parse(failed.body).reason, /revision conflict/)
+})
+
+test('Web 页面搜索交互实际调用 /aurorix/api/search 并转义不可信标题', async () => {
+  const html = pageHtml('zh-CN')
+  const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
+  const elements = new Map()
+  const element = (id) => {
+    if (!elements.has(id)) elements.set(id, {
+      id, value: '', textContent: '', innerHTML: '', style: {}, handlers: {},
+      classList: { add() {}, remove() {} },
+      addEventListener(type, fn) { this.handlers[type] = fn },
+      querySelectorAll() { return [] },
+    })
+    return elements.get(id)
+  }
+  const document = { getElementById: element }
+  const calls = []
+  const fetch = async (url, options = {}) => {
+    calls.push({ url: String(url), options })
+    const pathname = new URL(String(url), 'http://127.0.0.1:3080').pathname
+    const data = pathname.endsWith('/state')
+      ? { planes: { explicit: 1 }, total: 1, hits: [{ id: 'M-1', title: '初始', plane: 'long_term', preview: '初始摘要' }] }
+      : pathname.endsWith('/vault-list')
+        ? { items: [] }
+        : pathname.endsWith('/search')
+          ? { ok: true, planes: { explicit: 1 }, total: 1, searchTotal: 1, hits: [{ id: 'M-XSS', title: '<img src=x onerror=alert(1)>', plane: 'long_term', preview: '命中' }] }
+          : { ok: false, reason: 'unknown endpoint' }
+    return new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  new Function('document', 'fetch', 'alert', script)(document, fetch, () => {})
+  await new Promise((resolve) => setImmediate(resolve))
+  element('q').value = 'needle'
+  await element('go').onclick()
+  const searchCall = calls.find((x) => x.url.endsWith('/aurorix/api/search'))
+  assert.ok(searchCall, `搜索 API URL 必须正确，实际: ${calls.map((x) => x.url).join(', ')}`)
+  assert.equal(JSON.parse(searchCall.options.body).query, 'needle')
+  assert.match(element('results').innerHTML, /&lt;img/)
+  assert.doesNotMatch(element('results').innerHTML, /<img src=x/)
+})
+
+test('Web 页面：空结果显示「没有匹配」，接口失败显示错误而不是零命中', async () => {
+  const html = pageHtml('zh-CN')
+  const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)?.[1]
+  const run = async (searchResponse) => {
+    const elements = new Map()
+    const element = (id) => {
+      if (!elements.has(id)) elements.set(id, {
+        id, value: '', textContent: '', innerHTML: '', style: {}, handlers: {},
+        classList: { add() {}, remove() {} },
+        addEventListener(type, fn) { this.handlers[type] = fn },
+        querySelectorAll() { return [] },
+      })
+      return elements.get(id)
+    }
+    const fetch = async (url) => {
+      const pathname = new URL(String(url), 'http://127.0.0.1').pathname
+      const data = pathname.endsWith('/state') ? { planes: {}, total: 1, hits: [] }
+        : pathname.endsWith('/vault-list') ? { items: [] }
+        : searchResponse
+      return new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    new Function('document', 'fetch', 'alert', script)({ getElementById: element }, fetch, () => {})
+    await new Promise((r) => setImmediate(r))
+    element('q').value = 'needle'
+    await element('go').onclick()
+    return element('results').innerHTML
+  }
+
+  const empty = await run({ ok: true, planes: {}, total: 1, searchTotal: 0, hits: [] })
+  assert.match(empty, /没有匹配的记忆/, '空结果要说没匹配')
+
+  // 后端失败时页面收到 502，必须显示错误，不能伪装成零命中
+  const errorHtml = await run({ ok: false, reason: '后端挂了' }).catch?.(() => '')
+  const html2 = pageHtml('zh-CN')
+  const script2 = html2.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)?.[1]
+  const elements = new Map()
+  const element = (id) => {
+    if (!elements.has(id)) elements.set(id, {
+      id, value: '', textContent: '', innerHTML: '', style: {}, handlers: {},
+      classList: { add() {}, remove() {} },
+      addEventListener(type, fn) { this.handlers[type] = fn },
+      querySelectorAll() { return [] },
+    })
+    return elements.get(id)
+  }
+  const failing = async (url) => {
+    const pathname = new URL(String(url), 'http://127.0.0.1').pathname
+    if (pathname.endsWith('/search')) return new Response(JSON.stringify({ ok: false, reason: '后端挂了' }), { status: 502, headers: { 'content-type': 'application/json' } })
+    if (pathname.endsWith('/vault-list')) return new Response(JSON.stringify({ items: [] }), { status: 200 })
+    return new Response(JSON.stringify({ planes: {}, total: 1, hits: [] }), { status: 200 })
+  }
+  new Function('document', 'fetch', 'alert', script2)({ getElementById: element }, failing, () => {})
+  await new Promise((r) => setImmediate(r))
+  element('q').value = 'needle'
+  await element('go').onclick()
+  assert.match(element('results').innerHTML, /检索失败/, '接口失败要显示错误')
+  assert.match(element('results').innerHTML, /后端挂了/, '错误里要带后端给的原因')
+  assert.doesNotMatch(element('results').innerHTML, /没有匹配的记忆/, '失败不能被说成零命中')
+  void errorHtml
+})
+
+
+test('HTTP 与真实 abook：临时库搜索、空结果、详情编辑及回读', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agb-web-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const backend = createBackend({ root, autoInstall: false })
+  const before = await backend.context()
+  assert.equal(before.ok, true, before.reason)
+  assert.equal(before.total, 0, '只有确认空白临时库后才允许写入')
+  const handler = createWebHandler({ backend, connection: makeConnection() })
+  const server = createServer((req, res) => handler(req, res).catch(() => {
+    if (!res.headersSent) res.writeHead(500)
+    res.end()
+  }))
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const origin = `http://127.0.0.1:${server.address().port}`
+  const anon = await fetch(origin + PREFIX + '/api/state')
+  assert.equal(anon.status, 401)
+  await anon.text()
+  const api = async (action, body, expected = 200) => {
+    const r = await fetch(origin + PREFIX + '/api/' + action, {
+      method: 'POST', headers: { cookie: VALID_COOKIE, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const data = await r.json()
+    assert.equal(r.status, expected, data.reason)
+    return data
+  }
+  const { record } = await api('write', { plane: 'explicit', title: 'HTTP 集成测试', body: '定位字词', readWhen: '验收' })
+  assert.ok(record.id)
+  const found = await api('search', { query: '定位字词' })
+  assert.equal(found.searchTotal, 1)
+  assert.equal(found.hits[0].id, record.id)
+  assert.deepEqual((await api('search', { query: '不存在的替代词' })).hits, [])
+  const { detail } = await api('detail', { id: record.id, kind: 'memory' })
+  assert.equal(detail.body, '定位字词')
+  await api('save', { id: record.id, title: '新标题', readWhen: '另一个时机', revision: detail.revision }, 400)
+  const longBody = '完整长正文。'.repeat(500)
+  await api('save', { id: record.id, title: '新标题', body: longBody, readWhen: '另一个时机', revision: detail.revision })
+  const reread = await api('detail', { id: record.id, kind: 'memory' })
+  assert.equal(reread.detail.title, '新标题')
+  assert.equal(reread.detail.body, longBody)
+  assert.equal(reread.detail.readWhen, '另一个时机')
+})
+
+test('Web 详情拒绝选项式与穿越式的记录标识，不把参数透给 abook', async () => {
+  const backend = makeBackend()
+  const handler = createWebHandler({ backend, connection: makeConnection() })
+  for (const id of ['--help', '../../vault/x', '/etc/passwd', 'a/b', '-x']) {
+    const memory = await call(handler, makeRequest(`${PREFIX}/api/detail`, { method: 'POST', body: { id, kind: 'memory' } }))
+    assert.equal(memory.statusCode, 400, `${id} 应被拒`)
+    const vault = await call(handler, makeRequest(`${PREFIX}/api/detail`, { method: 'POST', body: { id, kind: 'vault' } }))
+    assert.equal(vault.statusCode, 400, `${id}（保险箱）应被拒`)
+  }
+  const save = await call(handler, makeRequest(`${PREFIX}/api/vault-save`, { method: 'POST', body: { ident: 'a/b', purpose: 'x', body: 'y' } }))
+  assert.equal(save.statusCode, 400, '保险箱标识不能带路径分隔符')
+  assert.equal(backend.calls.vaultGet, 0, '被拒的请求不该碰后端')
+  assert.equal(backend.calls.vaultPut, 0)
+})

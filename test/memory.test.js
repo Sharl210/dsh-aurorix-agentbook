@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { createTestHost } from '../../../../skills/dsh-go-plugin/kit/lib/testing.js'
 import { apply } from '../lib/index.js'
 import { createBackend } from '../lib/abook.js'
-import { splitBody } from '../lib/view.js'
+import { PAGE_CHARS, joinPages, pageCount, pageSlice, splitPages } from '../lib/view.js'
 
 // 每个测试文件一个独立临时库：测试绝不能碰用户真实的 ~/AgentsBook。
 const TEST_ROOT = mkdtempSync(join(tmpdir(), 'agb-test-'))
@@ -373,30 +373,39 @@ test('保险箱：缺用途被拦住，不落库', async () => {
   h.dispose()
 })
 
-test('正文切块：超长正文按块切且说明截了多少', () => {
-  const long = 'x'.repeat(9000)
-  const r = splitBody(long)
-  assert.ok(r.blocks.length > 1, '超长正文应切成多块')
-  assert.ok(r.blocks.every((b) => b.length <= 900), '单块不超过 900 字')
-  assert.equal(r.total, 9000)
-  assert.ok(r.shown <= 8000, '显示上限 8000 字')
-  assert.ok(r.shown < r.total, '超长时应标出被截')
+test('正文分页：长正文分成多页，翻页拼回原文', () => {
+  const source = 'x'.repeat(9000)
+  assert.equal(pageCount(source), Math.ceil(9000 / PAGE_CHARS))
+  const parts = []
+  for (let i = 0; i < pageCount(source); i++) parts.push(pageSlice(source, i).text)
+  assert.equal(parts.join(''), source, '各页拼回原文必须逐字相等')
+  assert.ok(parts.every((p) => p.length <= PAGE_CHARS), '单页不超过 PAGE_CHARS')
 })
 
-test('正文切块：短正文原样一块，不标截断', () => {
-  const r = splitBody('短短的一段正文。\n第二行。')
-  assert.equal(r.blocks.length, 1)
-  assert.equal(r.shown, r.total)
-  assert.equal(r.blocks[0], '短短的一段正文。\n第二行。')
+test('正文分页：短正文一页，越界页码自动夹回范围', () => {
+  const r = pageSlice('短短的一段正文。\n第二行。', 5)
+  assert.equal(r.page, 0)
+  assert.equal(r.pages, 1)
+  assert.equal(r.text, '短短的一段正文。\n第二行。')
 })
 
-test('正文切块：块拼起来等于原文，不吞换行', () => {
-  const lines = Array.from({ length: 200 }, (_, i) => `第 ${i + 1} 行，这一行有点长度用来凑字数。`)
-  const source = lines.join('\n')
-  const r = splitBody(source)
-  assert.ok(r.blocks.length > 1, '应该切成多块')
-  assert.equal(r.blocks.join(''), source, '块拼回原文必须逐字相等')
-  assert.equal(r.shown, source.length)
+test('正文分页：改一页只替换该页，其他页原样保留', () => {
+  const source = 'a'.repeat(PAGE_CHARS) + 'b'.repeat(PAGE_CHARS) + 'c'.repeat(10)
+  const pages = splitPages(source)
+  assert.equal(pages.length, 3, '应切成三页')
+  pages[1] = 'B'.repeat(PAGE_CHARS)
+  const next = joinPages(pages)
+  assert.equal(next.slice(0, PAGE_CHARS), 'a'.repeat(PAGE_CHARS), '第 0 页不该被碰')
+  assert.equal(next.slice(PAGE_CHARS, PAGE_CHARS * 2), 'B'.repeat(PAGE_CHARS), '第 1 页应被替换')
+  assert.equal(next.slice(PAGE_CHARS * 2), 'c'.repeat(10), '第 2 页不该被碰')
+})
+
+test('正文分页：某页变长不挪动后面页的边界', () => {
+  const pages = splitPages('a'.repeat(PAGE_CHARS) + 'b'.repeat(PAGE_CHARS))
+  pages[0] = `${pages[0]}XX` // 第 0 页加长
+  const next = joinPages(pages)
+  assert.ok(next.endsWith('b'.repeat(PAGE_CHARS)), '第 1 页内容必须原样留在末尾')
+  assert.equal(next.length, PAGE_CHARS * 2 + 2)
 })
 
 test('后端不可用时不崩，调用返回可读原因', async () => {
@@ -480,5 +489,79 @@ test('详情页能就地编辑保险箱条目', async () => {
   assert.match(String(got.record?.body ?? ''), /改过的明文/, '明文应被改掉')
   assert.match(String(got.record?.purpose ?? ''), /改过的用途/, '用途应被改掉')
 
+  h.dispose()
+})
+
+test('长正文：手机端按页改完再保存，全文不丢字', async () => {
+  const backend = createBackend({ root: TEST_ROOT })
+  const title = `长正文分页${stamp()}`
+  // 远超单页 600 字，也超过宿主单次提交 4 KiB 的量级，模拟库里真实的七千字记录。
+  const source = Array.from({ length: 12 }, (_, i) => `第${i + 1}段：${'内容'.repeat(120)}`).join('\n')
+  const seeded = await seed(backend, title, 'long_term', source)
+  const h = await host()
+  const feed = h.subscribe('memory-home', { sessionId: 's1' })
+  await wait(300)
+
+  await act(h, 'open-hit', { id: seeded.id })
+  await act(h, 'detail-edit', {})
+
+  const data = await until(feed, (x) => Number(x.detailPage) === 0 && x.detailEditing === true, '进编辑态')
+  // 推给 App 的只有当前这一页：整篇正文不进每次刷新的数据，
+  // 否则 16 KB 的 patch 预算会被一条七千字的记录独自吃光。
+  assert.ok(Number(data.detailPageCount) > 1, `长正文应分多页，实际 ${data.detailPageCount} 页`)
+  assert.ok(data.detailDraft.body.length <= PAGE_CHARS, `单页不该超过 ${PAGE_CHARS} 字，实际 ${data.detailDraft.body.length}`)
+
+  // 逐页改：每页在末尾加一个标记，保存后自动翻到下一页，直到最后一页。
+  const total = source.length
+  let guard = 0
+  for (;;) {
+    const view = await h.view('memory-home', { sessionId: 's1' })
+    const flat = JSON.stringify(view.view)
+    if (!flat.includes('detail-save')) break
+    const state = feed.data
+    const marked = `${state.detailDraft.body}·页${state.detailPage + 1}`
+    const r = await act(h, 'detail-save', {
+      values: {
+        'data.detailDraft.title': title,
+        'data.detailDraft.body': marked,
+        'data.detailDraft.readWhen': '长正文测试',
+      },
+    })
+    assert.deepEqual(r.issues ?? [], [], `保存不应报错：${JSON.stringify(r.issues)}`)
+    if (Number(state.detailPageCount) <= 1) break
+    if (++guard > Number(state.detailPageCount) + 2) throw new Error('翻页没有推进，疑似死循环')
+    if (feed.data.detailEditing !== true) break
+  }
+
+  // 回读：每页标记都在，且原文一个字都没丢。
+  const read = await backend.read(seeded.id)
+  assert.equal(read.ok, true)
+  const saved = String(read.record.content)
+  assert.ok(saved.length >= total, `保存后不应变短：${saved.length} < ${total}`)
+  for (let i = 1; i <= pageCount(source); i++) {
+    assert.ok(saved.includes(`·页${i}`), `第 ${i} 页的改动应落库`)
+  }
+  assert.ok(saved.startsWith('第1段：'), '开头应保留')
+
+  await drop(backend, seeded)
+  feed.stop()
+  h.dispose()
+})
+
+test('长正文：末尾追加不受单页上限限制', async () => {
+  const backend = createBackend({ root: TEST_ROOT })
+  const title = `追加测试${stamp()}`
+  const seeded = await seed(backend, title, 'long_term', '开头。')
+  const h = await host()
+  await act(h, 'open-hit', { id: seeded.id })
+  await act(h, 'detail-edit', {})
+  const extra = '追加'.repeat(900)
+  const r = await act(h, 'detail-append', { values: { 'data.detailDraft.append': extra } })
+  assert.deepEqual(r.issues ?? [], [], `追加不应报错：${JSON.stringify(r.issues)}`)
+  const read = await backend.read(seeded.id)
+  assert.equal(read.ok, true)
+  assert.ok(String(read.record.content).includes(extra), '追加内容应原样落库')
+  assert.ok(String(read.record.content).startsWith('开头。'), '原文应保留')
+  await drop(backend, seeded)
   h.dispose()
 })

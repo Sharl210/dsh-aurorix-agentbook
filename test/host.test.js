@@ -502,3 +502,87 @@ test('工具：aurorix_sh 能跑管道、grep 与 abook', async () => {
 
   h.th.dispose()
 })
+
+test('后端：发布信息解析——版本号与摘要都要真校验', async () => {
+  const { ensureBackend } = await import('../lib/backend.js')
+  const realFetch = globalThis.fetch
+  const asset = (await import('../lib/backend.js')).assetName()
+  const digest = 'a'.repeat(64)
+  const stub = (payload) => {
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('api.github.com')) return { ok: true, status: 200, json: async () => payload }
+      return { ok: false, status: 404 }
+    }
+  }
+  // 合法的 tag 必须被接受：之前这里是双转义的正则，任何版本号都会被判无效，
+  // 于是「后端缺失首次使用」这条路必然 catalog-failed。
+  for (const tag of ['v1.8.243', '1.8.243', 'v1.8.243-rc.1']) {
+    stub({ tag_name: tag, assets: [{ name: asset, digest: `sha256:${digest}` }] })
+    const r = await ensureBackend({ home: '/tmp/nonexistent-dsh-home-for-test', autoInstall: true }).catch((e) => ({ error: e }))
+    assert.ok(r.error === undefined || r.error.code !== 'catalog-failed', `合法版本 ${tag} 不该被判无效：${r.error?.message}`)
+  }
+  // 畸形的 tag 仍然要拒
+  stub({ tag_name: '../evil', assets: [{ name: asset, digest: `sha256:${digest}` }] })
+  const bad = await ensureBackend({ home: '/tmp/nonexistent-dsh-home-for-test', autoInstall: true }).catch((e) => ({ error: e }))
+  assert.equal(bad.error?.code, 'catalog-failed', '畸形版本号必须拒绝')
+  // 缺摘要也要拒，不能拿没校验的文件装上去
+  stub({ tag_name: 'v1.8.243', assets: [{ name: asset }] })
+  const noDigest = await ensureBackend({ home: '/tmp/nonexistent-dsh-home-for-test', autoInstall: true }).catch((e) => ({ error: e }))
+  assert.equal(noDigest.error?.code, 'catalog-failed', '没有 SHA-256 摘要必须拒绝')
+  globalThis.fetch = realFetch
+})
+
+test('工具：aurorix_sh 不把引擎环境里的凭据传给子进程', async () => {
+  const h = await host()
+  const sh = h.tools.get('aurorix_sh')
+  const saved = {}
+  const planted = {
+    DEEPSEEK_API_KEY: 'sk-should-not-leak',
+    MY_API_KEY: 'mw-should-not-leak',
+    GITHUB_TOKEN: 'ghp-should-not-leak',
+    PLUGIN_NORMAL_VAR: 'keep-me',
+  }
+  for (const [k, v] of Object.entries(planted)) {
+    saved[k] = process.env[k]
+    process.env[k] = v
+  }
+  try {
+    const r = await call(sh, { command: 'env | sort' })
+    assert.equal(r.code, 0, r.stderr)
+    for (const [k, v] of Object.entries(planted)) {
+      if (k === 'PLUGIN_NORMAL_VAR') continue
+      assert.ok(!r.stdout.includes(v), `${k} 的值不该出现在子进程环境里`)
+    }
+    assert.match(r.stdout, /PLUGIN_NORMAL_VAR=keep-me/, '普通变量要照常保留，别把环境清空')
+    assert.match(r.stdout, /^PATH=/m, 'PATH 必须保留，否则 abook 找不到')
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    h.th.dispose?.()
+  }
+})
+
+test('工具：aurorix_attach 拒绝非白名单动作与选项式的记录名', async () => {
+  const h = await host()
+  const tool = h.tools.get('aurorix_attach')
+  const bad = await call(tool, { action: '--help', record: 'whatever' })
+  assert.equal(bad.ok, false, '不在白名单的动作要被拒')
+  assert.match(bad.text, /不支持的动作/)
+  const flaggy = await call(tool, { action: 'list', record: '--force' })
+  assert.equal(flaggy.ok, false, '以 - 开头的记录标识要被拒，不然会被当成命令行选项')
+  assert.match(flaggy.text, /不能以 - 开头/)
+  h.th.dispose?.()
+})
+
+test('工具：aurorix_attach 拒绝带 .. 或绝对路径的记录名', async () => {
+  const h = await host()
+  const tool = h.tools.get('aurorix_attach')
+  for (const record of ['../../../tmp/evil', '/etc/passwd', 'a\\b']) {
+    const r = await call(tool, { action: 'list', record })
+    assert.equal(r.ok, false, `${record} 应被拒`)
+    assert.match(r.text, /不能带 \.\. 或绝对路径/)
+  }
+  h.th.dispose?.()
+})
