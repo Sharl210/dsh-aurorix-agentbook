@@ -126,6 +126,29 @@ npm view dsh-aurorix-agentbook version   # 应该是刚发的版本
 
 ## 四、变更日志
 
+### 1.5.0（2026-12-01）
+
+- **详情页可编辑**。记忆改标题/正文/读时机，保险箱改用途/明文。保存走 `memory update --expect-revision`，别人抢先改了不会被静默覆盖；退出去只读态。
+- **Web 面板**（`lib/web.js`，8.5KB 页面）。走 dsh 自己的扩展点：
+  - `webServer.register({ kind:'prefix', path:'/aurorix/', handler })` 提供页面与 API
+  - `ctx.on('webserver/index-inject', ...)` 注入一段脚本，等 SPA 导航渲染后插「记忆库」链接
+  - 手机上 `ctx.inject(['webServer'])` 拿不到服务，静默跳过
+- **详情缓存**：30 秒 TTL、40 条 LRU。实测 `backend.read` 190~230ms 全在 abook 子进程启动，重复进同一条现在 0ms；写操作后整份清。
+
+**延迟数据（先量再改）**：
+
+```
+backend.read(一条)   190~230ms
+memoryData           0.05ms
+memoryView           0.00ms
+```
+
+视图构建根本不慢，慢的只有子进程。返回按钮路径零库调用——`loadedAt` 只在首次设置。
+
+**测试写错了两处，白折腾好几轮**：`memory.test.js` 的 `host()` 返回 `h` 本身，我照着 `host.test.js` 的 `{th, ...h}` 结构写了 `h.th.dispose()`，于是两个用例在收尾时抛 `Cannot read properties of undefined`。表现是「只有这两个红、单跑也红、错误不是断言失败」，我几次 grep `AssertionError` 都没抓到，误判成并发污染。
+
+**教训**：测试红了先看**错误类型**，不要只 grep 断言失败。`TypeError` 和 `AssertionError` 是两回事。
+
 ### 1.4.2（2026-12-01）
 
 - **去掉 npm 的 `postinstall`**。它是 1.1.0 加的，本意是装完就把后端拉下来；实际后果是 pnpm 默认忽略 build script，于是 `dsh plugin add` 抛 `ERR_PNPM_IGNORED_BUILDS` 并以退出码 1 结束——**包其实装好了**（`+ dsh-aurorix-agentbook@1.4.1` 已经打出来，bundles 也注册了），但 dsh 判定失败，用户看到的是"装不上"。

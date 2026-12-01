@@ -415,3 +415,70 @@ test('后端不可用时不崩，调用返回可读原因', async () => {
     else process.env.ABOOK_BIN = saved
   }
 })
+
+test('详情页能就地编辑记忆：改标题、正文、读时机', async () => {
+  const h = await host()
+  const backend = createBackend({ root: TEST_ROOT })
+  const seeded = await seed(backend, `可编辑记忆${stamp()}`, 'explicit', '改之前的正文')
+
+  // 进详情，点编辑
+  await act(h, 'open-hit', { id: seeded.id })
+  await act(h, 'detail-edit', {})
+
+  // 直接看视图：订阅拿到的是投递副本，未必在这一拍就更新。
+  const v = await h.view('memory-home', { sessionId: 's1' }, { locale: 'zh-CN' })
+  const flat = JSON.stringify(v.view ?? {})
+  assert.match(flat, /保存修改/, '编辑态应出现保存按钮')
+  assert.match(flat, /detailDraft/, '表单应绑定到 detailDraft')
+
+  // 保存
+  const r = await act(h, 'detail-save', {
+    values: {
+      'data.detailDraft.title': '改过的标题',
+      'data.detailDraft.body': '改过的正文',
+      'data.detailDraft.readWhen': '改过的时机',
+    },
+  })
+  assert.deepEqual(r.issues ?? [], [], `保存不应报错：${JSON.stringify(r.issues)}`)
+
+  // 读回确认三个字段都落了
+  const read = await backend.read(seeded.id)
+  assert.equal(read.ok, true)
+  assert.equal(read.record.title, '改过的标题', '标题应被改掉')
+  assert.equal(read.record.content, '改过的正文', '正文应被改掉')
+  assert.equal(read.record.read_when, '改过的时机', '读时机应被改掉')
+  assert.ok(Number(read.record.revision) > 1, 'revision 应该涨')
+
+  await backend.remove(seeded.id)
+  h.dispose()
+})
+
+test('详情页能就地编辑保险箱条目', async () => {
+  const h = await host()
+  const backend = createBackend({ root: TEST_ROOT })
+  // 进保险箱列表 → 打开第一条
+  // 用自己写的那条，别依赖列表顺序——临时库里还有 seed 的 e2e-test-key。
+  const mine = `edit-key-${stamp()}`
+  await backend.vaultPut({ ident: mine, purpose: '原用途', body: '原明文' })
+  const list = await backend.vaultList()
+  assert.equal(list.ok, true, `应能列保险箱：${list.reason}`)
+  assert.ok((list.items ?? []).some((x) => x.ident === mine), '刚写的条目应在清单里')
+
+  await act(h, 'open-vault', { ident: mine })
+  await act(h, 'detail-edit', {})
+
+  const r = await act(h, 'detail-save', {
+    values: {
+      'data.detailDraft.purpose': '改过的用途',
+      'data.detailDraft.body': '改过的明文',
+    },
+  })
+  assert.deepEqual(r.issues ?? [], [], `保存不应报错：${JSON.stringify(r.issues)}`)
+
+  const got = await backend.vaultGet(mine)
+  assert.equal(got.ok, true)
+  assert.match(String(got.record?.body ?? ''), /改过的明文/, '明文应被改掉')
+  assert.match(String(got.record?.purpose ?? ''), /改过的用途/, '用途应被改掉')
+
+  h.dispose()
+})
