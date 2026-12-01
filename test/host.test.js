@@ -628,3 +628,18 @@ test('工具：aurorix_guide 能取到能力地图，注入手册写明三层现
   assert.match(manual, /attach sync/, '手册要点明 attach 不存在 sync 这个坑')
   h.th.dispose?.()
 })
+
+test('清单：面板不再挂在 chat.panel，避免底部多出一个重复的「插件」入口', async () => {
+  const { readFileSync } = await import('node:fs')
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const panel = pkg.dshGo.contributes.panels.find((x) => x.id === 'memory-home')
+  assert.ok(panel !== undefined)
+  // chat.panel 是聊天页「插件」胶囊的弹层。这个面板已经能从输入框上方的状态条直接打开，
+  // 再挂 chat.panel 会让底部多一个入口指向同一个页面，纯属重复。
+  assert.ok(!panel.placement.includes('chat.panel'), `面板不该再挂 chat.panel：${panel.placement.join(', ')}`)
+  assert.ok(panel.placement.includes('session.tab'), '对话详情页仍要能打开')
+  assert.ok(panel.placement.includes('features'), '「全部功能」里仍要能打开')
+  // 状态条直接指向这个面板，所以入口没有丢
+  const strip = pkg.dshGo.contributes['composer.strip'].find((x) => x.id === 'memory-strip')
+  assert.equal(strip.panel, 'memory-home')
+})
