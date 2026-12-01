@@ -491,7 +491,7 @@ test('工具：aurorix_sh 能跑管道、grep 与 abook', async () => {
   assert.equal(b.code, 0, `abook 应能跑：${b.stderr}`)
   assert.match(b.stdout, /planes/, 'grep 应能加工 abook 的输出')
 
-  // shell 里的 abook 必须就是插件自己那个：PATH 只对子进程前置，不动系统环境。
+  // shell 里的 abook 必须就是插件自己那份：PATH 只对这条子进程前置，系统里没有它。
   const w = await call(sh, { command: 'command -v abook || which abook' })
   assert.match(String(w.stdout), /dsh-aurorix-agentbook[\\/]+bin[\\/]+abook|abook\.exe/, `shell 里的 abook 应指向插件自带：${w.stdout}`)
 
@@ -503,33 +503,44 @@ test('工具：aurorix_sh 能跑管道、grep 与 abook', async () => {
   h.th.dispose()
 })
 
-test('后端：发布信息解析——版本号与摘要都要真校验', async () => {
-  const { ensureBackend } = await import('../lib/backend.js')
+test('后端：只从包内取二进制，不联网、不写 PATH', async () => {
+  const { ensureBackend, vendoredPath, packageVersion, assetName } = await import('../lib/backend.js')
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+
+  // 包内必须有当前平台这一份；加载失败说明 vendor 不全
+  const src = vendoredPath()
+  assert.ok(src !== undefined, `没有 ${process.platform}/${process.arch} 的包内二进制`)
+  assert.ok(fs.existsSync(src), `包内缺文件：${src}`)
+
+  // 全程不许发生任何网络请求：一旦联网这里就会抛
   const realFetch = globalThis.fetch
-  const asset = (await import('../lib/backend.js')).assetName()
-  const digest = 'a'.repeat(64)
-  const stub = (payload) => {
-    globalThis.fetch = async (url) => {
-      if (String(url).includes('api.github.com')) return { ok: true, status: 200, json: async () => payload }
-      return { ok: false, status: 404 }
-    }
+  let fetched = 0
+  globalThis.fetch = async () => { fetched += 1; throw new Error('不该联网') }
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'backend-'))
+  try {
+    const r = await ensureBackend({ home })
+    assert.equal(r.source, 'vendored', '首次应该从包内取')
+    assert.equal(r.version, packageVersion(), '版本应与包版本一致')
+    assert.equal(fetched, 0, '取二进制不该联网')
+    assert.ok(fs.existsSync(r.bin), '应落地到插件数据目录')
+    // 落地的那份要与包内逐字节相同
+    assert.equal(
+      (await import('node:crypto')).createHash('sha256').update(fs.readFileSync(r.bin)).digest('hex'),
+      r.sha256,
+      '落地文件必须与包内一致',
+    )
+    // 第二次走缓存，不再复制
+    const again = await ensureBackend({ home })
+    assert.equal(again.source, 'cached')
+  } finally {
+    globalThis.fetch = realFetch
+    fs.rmSync(home, { recursive: true, force: true })
   }
-  // 合法的 tag 必须被接受：之前这里是双转义的正则，任何版本号都会被判无效，
-  // 于是「后端缺失首次使用」这条路必然 catalog-failed。
-  for (const tag of ['v1.8.243', '1.8.243', 'v1.8.243-rc.1']) {
-    stub({ tag_name: tag, assets: [{ name: asset, digest: `sha256:${digest}` }] })
-    const r = await ensureBackend({ home: '/tmp/nonexistent-dsh-home-for-test', autoInstall: true }).catch((e) => ({ error: e }))
-    assert.ok(r.error === undefined || r.error.code !== 'catalog-failed', `合法版本 ${tag} 不该被判无效：${r.error?.message}`)
-  }
-  // 畸形的 tag 仍然要拒
-  stub({ tag_name: '../evil', assets: [{ name: asset, digest: `sha256:${digest}` }] })
-  const bad = await ensureBackend({ home: '/tmp/nonexistent-dsh-home-for-test', autoInstall: true }).catch((e) => ({ error: e }))
-  assert.equal(bad.error?.code, 'catalog-failed', '畸形版本号必须拒绝')
-  // 缺摘要也要拒，不能拿没校验的文件装上去
-  stub({ tag_name: 'v1.8.243', assets: [{ name: asset }] })
-  const noDigest = await ensureBackend({ home: '/tmp/nonexistent-dsh-home-for-test', autoInstall: true }).catch((e) => ({ error: e }))
-  assert.equal(noDigest.error?.code, 'catalog-failed', '没有 SHA-256 摘要必须拒绝')
-  globalThis.fetch = realFetch
+
+  // 平台没有对应构建时要给明确错误，不能自己猜一个
+  assert.equal(assetName('linux', 's390x', false), undefined)
 })
 
 test('工具：aurorix_sh 不把引擎环境里的凭据传给子进程', async () => {
@@ -642,4 +653,28 @@ test('清单：面板不再挂在 chat.panel，避免底部多出一个重复的
   // 状态条直接指向这个面板，所以入口没有丢
   const strip = pkg.dshGo.contributes['composer.strip'].find((x) => x.id === 'memory-strip')
   assert.equal(strip.panel, 'memory-home')
+})
+
+test('提示词：把「查记忆」写成默认动作，不是可选项', async () => {
+  const h = await host()
+  const recall = h.tools.get('aurorix_recall')
+  const remember = h.tools.get('aurorix_remember')
+
+  // 工具描述是模型每轮都会看到的东西，主动性的关键在这里
+  assert.match(String(recall.description), /默认动作|必查|直接调/, '检索描述里要写明这是默认动作')
+  assert.match(String(recall.description), /动手|构建|发版/, '要给出具体触发场景，而不是泛泛说"相关时"')
+  assert.match(String(recall.description), /刚聊过|这轮简单|应该记得/, '要明确点出常见的跳过借口')
+
+  assert.match(String(remember.description), /不需要批准|直接写/, '写入不该等批准')
+  for (const plane of ['explicit', 'long_term', 'episodic', 'profile', 'soul', 'rules']) {
+    assert.match(String(remember.description), new RegExp(plane), `平面 ${plane} 要写清什么时候用`)
+  }
+  assert.match(String(remember.description), /不要等用户提|就该写/, '要说明主动写入的时机')
+
+  // 注入的说明段落里同样要有这份清单
+  const manual = h.sections.find((x) => x.name === 'aurorix-memory-manual')
+  const text = String(manual.text())
+  assert.match(text, /默认动作/, '注入文本里也要强调主动查')
+  assert.match(text, /禁把这几种说法当跳过理由|跳过理由/, '要点名常见借口')
+  h.th.dispose()
 })

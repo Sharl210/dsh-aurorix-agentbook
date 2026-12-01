@@ -118,8 +118,27 @@ test('页面响应有安全响应头，生成的脚本语法有效且使用绝�
   assert.ok(servedHtml.includes(`<style nonce="${nonce}">`), 'HTML 样式 nonce 必须与 CSP 相同')
   assert.doesNotMatch(servedHtml, /<script(?! nonce=)/, '不能有无 nonce 的 inline script')
   assert.doesNotMatch(servedHtml, /\sstyle=/, '页面不能使用 inline style 属性')
-  assert.equal(response.headers['x-frame-options'], 'DENY')
+  // 面板要用同源 iframe 装进宿主页面，所以页面自身允许被同源框；
+  // 但不能被任意站点框走——framing 只放行 self。
+  assert.equal(response.headers['x-frame-options'], 'SAMEORIGIN')
+  assert.match(response.headers['content-security-policy'], /frame-ancestors 'self'/, 'CSP 要放行同源 iframe')
+  assert.doesNotMatch(response.headers['content-security-policy'], /frame-ancestors \*/, '不能放行任意来源')
   assert.equal(response.headers['cache-control'], 'no-store')
+})
+
+test('网页入口是自绘悬浮按钮，不再克隆宿主导航项', async () => {
+  const { floatButtonScript } = await import('../lib/web.js')
+  const script = floatButtonScript('/aurorix', '记忆库')
+  // 克隆宿主导航项依赖每次构建都会变的类名与 DOM 结构，宿主一改版就错位——这条已废弃。
+  assert.doesNotMatch(script, /querySelector\('nav/, '不应再去 nav 里找样板')
+  assert.doesNotMatch(script, /cloneNode/, '不应再克隆宿主元素')
+  // 新入口只依赖 body 与内联样式，宿主怎么改版都不影响
+  assert.match(script, /document\.body\.appendChild/, '按钮要挂在 body 上')
+  assert.match(script, /iframe/, '面板用 iframe 装，样式互不污染')
+  assert.match(script, /Escape/, '要能按 Esc 关掉')
+  assert.match(script, /frame\.src = HREF/, 'iframe 首次打开才加载')
+  // 生成的脚本必须语法有效
+  new Function(script)
 })
 
 test('Web state 返回真实计数和记录；后端失败不能伪装成空库', async () => {

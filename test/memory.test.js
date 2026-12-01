@@ -408,13 +408,13 @@ test('正文分页：某页变长不挪动后面页的边界', () => {
   assert.equal(next.length, PAGE_CHARS * 2 + 2)
 })
 
-test('后端不可用时不崩，调用返回可读原因', async () => {
-  // 惰性安装之后：createBackend 总返回对象，失败延到第一次调用，而且不抛异常。
-  // 这里把三条来源全部堵死：ABOOK_BIN 指空、插件目录用不存在的 home、关掉自动下载。
+test('后端取不到时不崩，调用返回可读原因', async () => {
+  // 后端是惰性取的：createBackend 总返回对象，失败延到第一次调用，而且不抛异常。
+  // 这里把 abookPath 指到一个不存在的路径，模拟"用户填错了"。
   const saved = process.env.ABOOK_BIN
   process.env.ABOOK_BIN = '/nonexistent/abook'
   try {
-    const backend = createBackend({ home: '/tmp/no-such-dsh-home', autoInstall: false })
+    const backend = createBackend({ configured: '/nonexistent/abook' })
     assert.ok(backend !== undefined, 'createBackend 不该返回 undefined')
     const ctx = await backend.context()
     assert.equal(ctx.ok, false, '后端不可用时 context 应返回 ok:false')

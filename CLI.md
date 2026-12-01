@@ -4,7 +4,9 @@
 
 ## 怎么直接用
 
-插件安装后会在 PATH 里建一个软链，终端里直接敲 `abook` 就行，不用带路径：
+二进制随插件包一起发：`vendor/` 下按平台架构各一份，插件运行时挑对应那份复制到自己的数据目录，全程离线。系统 PATH 里没有它，也不该有。
+
+要用命令行，走插件的 shell 工具（`aurorix_sh`）——它只对那一条子进程前置 PATH，在那里可以直接敲 `abook`：
 
 ```sh
 abook version        # 看版本与平台标记
@@ -12,7 +14,7 @@ abook state          # 库状态：记录数、地图数、一致性
 abook help           # 全部命令一览
 ```
 
-软链指向插件自己的二进制（`<DSH_HOME>/cache/dsh-aurorix-agentbook/bin/abook`），不复制、不改 PATH 变量、不写 shell 配置。
+插件自己的二进制落在 `<DSH_HOME>/cache/dsh-aurorix-agentbook/bin/abook`；不改 PATH 变量、不写 shell 配置、不在系统目录留软链。
 
 ## 库根
 

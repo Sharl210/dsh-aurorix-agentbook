@@ -2,9 +2,8 @@
 # （提示词注入 / aurorix_recall 与 aurorix_remember 工具 / /memory 系列命令）合一。
 #
 # 配置字段（改这里，重启宿主后生效）：
-#   abookPath         abook 可执行文件绝对路径；留空则用插件自带的，缺了自动下载
+#   abookPath         abook 可执行文件绝对路径；留空用插件包里自带的那份（按平台架构自动挑）
 #   home              DSH 家目录；留空取 $DSH_HOME 或 ~/.dsh。程序放 <home>/cache/dsh-aurorix-agentbook/bin
-#   autoInstall       后端缺失时是否自动下载对应平台的 abook（不改 PATH、不装系统目录）
 #   root              记忆库根；留空则不传 --root，由 abook 按程序所在目录推导
 #   injectSection     是否注入记忆协议段落
 #   injectSnapshot    是否把分层快照注入运行时上下文
@@ -26,7 +25,6 @@
         abookPath: ''
         root: ''
         home: ''
-        autoInstall: true
         injectSection: true
         injectSnapshot: true
         residentLimit: 40
