@@ -511,3 +511,24 @@ test('packages 声明了浏览器侧入口，宿主才会加载 lib/client.js', 
   assert.equal(pkg.dsh?.client?.platform, 'web', 'dsh.client.platform 必填')
   assert.ok(Array.isArray(pkg.dsh.client.inject), 'dsh.client.inject 要声明依赖的客户端包')
 })
+
+test('exports 必须同时暴露包根与清单：只写 ./client 会让宿主整个跳过', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { createRequire } = await import('node:module')
+  const dir = new URL('..', import.meta.url)
+  const pkg = JSON.parse(readFileSync(new URL('package.json', dir), 'utf8'))
+
+  // 宿主 locatePkgJson 先解析包根拿到模块 URL，再往上找最近的 package.json。
+  // exports 只留 ./client 时，两处都返回 ERR_PACKAGE_PATH_NOT_EXPORTED，
+  // 合成器把这个包当成"没有客户端入口"直接跳过——bundle 路由 404，预载清单里也没有它。
+  assert.ok(pkg.exports?.['.'], '要暴露包根')
+  assert.ok(pkg.exports?.['./package.json'], '要暴露 package.json')
+  assert.ok(pkg.exports?.['./client'], '要暴露客户端入口')
+
+  // 三个子路径都得能真解析出来，否则等于没写
+  const req = createRequire(new URL('probe.js', dir))
+  for (const [spec, tail] of [['dsh-aurorix-agentbook', 'lib/index.js'], ['dsh-aurorix-agentbook/package.json', 'package.json'], ['dsh-aurorix-agentbook/client', 'lib/client.js']]) {
+    const hit = req.resolve(spec)
+    assert.ok(hit.endsWith(tail), `${spec} 应解析到 ${tail}，实际 ${hit}`)
+  }
+})
