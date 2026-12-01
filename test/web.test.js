@@ -523,3 +523,34 @@ test('入口注入监听挂在 webCtx 上：宿主在 webServer 层 emit，挂�
   rootBus.emit('webserver/index-inject', wrong)
   assert.equal(rootBus.count('webserver/index-inject'), 0, '不该在根 ctx 上再挂一份（会和 webCtx 重复注入）')
 })
+
+test('入口脚本自报到达阶段：出问题时分得清「没注入」和「挂不上」', async () => {
+  const { floatButtonScript } = await import('../lib/web.js')
+  const script = floatButtonScript('/aurorix', '记忆库')
+
+  // 脚本一进来就写阶段，宿主页面可以用 data-aurorix-stage 直接看出来
+  assert.match(script, /data-aurorix-stage/, '要写到达标记')
+  assert.match(script, /note\('script'\)/, '先标脚本已到')
+  assert.match(script, /mounted-anchored|mounted-fallback/, '挂载后要标是挂到锚点还是退路')
+
+  // 阶段标记要在挂载之前就写上：如果挂载抛错，至少能知道脚本已经进来了
+  assert.ok(script.indexOf("note('script')") < script.indexOf('function mount'), '先标到达，再谈挂载')
+})
+
+test('入口样式只用宿主真实存在的令牌，不写死主题色', async () => {
+  const { floatButtonScript } = await import('../lib/web.js')
+  const script = floatButtonScript('/aurorix', '记忆库')
+
+  // 宿主 CSS 里定义的是 --dsw-alias-*；--dsl-alias-* 一个都不存在。
+  // 写错不会报错，只会静默落到硬编码的浅色值——浅色主题下就是白底白字。
+  assert.doesNotMatch(script, /--dsl-alias-/, '--dsl-alias-* 在宿主里不存在，用了必然失效')
+  assert.match(script, /--dsw-alias-label-primary/, '文字色要用宿主真实的 label-primary')
+  assert.match(script, /--dsw-alias-bg-layer-2/, '面板底色要用宿主的 bg-layer-2')
+
+  // 不能有近白色的兜底值：主题深浅由宿主决定，写死就会有一半主题看不见
+  assert.doesNotMatch(script, /#e9efee/i, '不要写死近白色文字')
+  assert.doesNotMatch(script, /#0d1110/i, '不要写死深色底')
+
+  // 文字色要有 inherit 兜底：拿不到令牌时跟随宿主，而不是跟随某个硬编码值
+  assert.match(script, /var\(--dsw-alias-label-primary,\s*inherit\)/, '拿不到令牌时应继承宿主颜色')
+})
