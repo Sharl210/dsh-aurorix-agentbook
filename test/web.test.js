@@ -126,19 +126,30 @@ test('页面响应有安全响应头，生成的脚本语法有效且使用绝�
   assert.equal(response.headers['cache-control'], 'no-store')
 })
 
-test('网页入口是自绘悬浮按钮，不再克隆宿主导航项', async () => {
+test('网页入口挂在右上角那组按钮里，按位置找锚点而不依赖类名', async () => {
   const { floatButtonScript } = await import('../lib/web.js')
   const script = floatButtonScript('/aurorix', '记忆库')
-  // 克隆宿主导航项依赖每次构建都会变的类名与 DOM 结构，宿主一改版就错位——这条已废弃。
-  assert.doesNotMatch(script, /querySelector\('nav/, '不应再去 nav 里找样板')
-  assert.doesNotMatch(script, /cloneNode/, '不应再克隆宿主元素')
-  // 新入口只依赖 body 与内联样式，宿主怎么改版都不影响
-  assert.match(script, /document\.body\.appendChild/, '按钮要挂在 body 上')
+
+  // 入口在右上角：按几何位置找锚点，不查类名也不查 nav
+  assert.match(script, /getBoundingClientRect/, '要靠几何位置定位锚点')
+  assert.match(script, /r\.top > 90/, '只取页面顶部那一条')
+  assert.match(script, /\(window\.innerWidth \|\| 0\) \* 0\.5/, '只取右半边')
+  assert.doesNotMatch(script, /querySelector\('\.(_|ds-|css-)/, '不能依赖宿主的哈希类名')
+
+  // 插到锚点旁边并沿用宿主样式；宿主重渲染掉了要补回去
+  assert.match(script, /insertBefore\(entry, anchor\.nextSibling/, '应插在最右按钮之后，与宿主按钮同组')
+  assert.match(script, /cloneNode\(true\)/, '克隆锚点以沿用宿主尺寸与 hover')
+  assert.match(script, /MutationObserver/, '宿主重渲染后要补回')
+
+  // 找不到锚点时不能把入口弄丢
+  assert.match(script, /ax-fab-fallback/, '要有兜底定位')
+
+  // 面板本体
   assert.match(script, /iframe/, '面板用 iframe 装，样式互不污染')
+  assert.match(script, /frame\.src = HREF/, '首次打开才加载')
   assert.match(script, /Escape/, '要能按 Esc 关掉')
-  assert.match(script, /frame\.src = HREF/, 'iframe 首次打开才加载')
-  // 生成的脚本必须语法有效
-  new Function(script)
+
+  new Function(script) // 语法必须有效
 })
 
 test('Web state 返回真实计数和记录；后端失败不能伪装成空库', async () => {
