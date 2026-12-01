@@ -599,3 +599,41 @@ test('原生面板密度：平面两列并排，七项信息一条不少', async
   assert.match(String(data.planeSummary), /7 个平面/, '平面数改成说明文字，不做成第二块')
   assert.equal(view.style.gap, 'M', '顶层间距从 L 收到 M')
 })
+
+test('详情页：三种状态都不铺张，也没有重复信息', async () => {
+  const { memoryView } = await import('../lib/view.js')
+  const caps = { locale: 'zh-CN', components: ['textField', 'form', 'select'] }
+  const base = {
+    ok: true, total: 561, planes: {}, hasCredentialPlane: true, hits: [],
+    vault: { items: [], query: '', loaded: true },
+    detail: { kind: 'memory', id: 'N-1', title: 'T', body: 'x'.repeat(1200), plane: 'long_term', readWhen: '', updated: '' },
+    detailPage: 0,
+  }
+  const kinds = (v) => v.children.map((c) => c.type)
+
+  // 多页只读：翻页按钮与操作按钮原来各占一行，现在并成一组
+  const read = memoryView({ ...base, detailEditing: false }, caps)
+  const readActs = read.children.filter((c) => c.type === 'actions')
+  assert.equal(readActs.length, 1, '翻页与返回/编辑/复制应共用一行')
+  assert.equal(readActs[0].items.length, 5, '上一页/下一页/返回/编辑/复制五个都在')
+  // 元信息卡本身已经分隔正文，再压一条分隔线是重复
+  assert.equal(read.children.filter((c) => c.type === 'divider').length, 0, '不应再有独立分隔线')
+  assert.ok(!kinds(read).includes('divider'))
+
+  // 编辑态：页码说明并进表单标题，不再单占一行
+  const edit = memoryView({ ...base, detailEditing: true, detailDraft: { title: 'T', body: '', readWhen: '' } }, caps)
+  assert.deepEqual(kinds(edit), ['form', 'form', 'actions'], `编辑态应为 form/form/actions，实际 ${kinds(edit)}`)
+  assert.match(String(edit.children[0].label), /第 1\/2 页/, '页码要并进表单标题')
+  assert.match(String(edit.children[0].label), /普通记忆/, '种类也要保留在标题里')
+
+  // 单页记录不该出现「第 1/1 页」这种废话
+  const single = memoryView({
+    ...base, detailEditing: true, detailDraft: { title: 'T', body: '短', readWhen: '' },
+    detail: { ...base.detail, body: '短正文' },
+  }, caps)
+  assert.equal(single.children[0].label, '普通记忆', '单页时不提页码')
+
+  // 编辑态也要有追加框与保存，不能因为压缩把功能删掉
+  assert.ok(edit.children.some((c) => c.submit === 'detail-save'), '保存要在')
+  assert.ok(edit.children.some((c) => c.submit === 'detail-append'), '末尾追加要在')
+})
