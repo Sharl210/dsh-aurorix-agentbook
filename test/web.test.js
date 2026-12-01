@@ -484,3 +484,42 @@ test('Web 首屏密度：平面两列并排、只留一个主数字', async () =
   assert.match(element('planeCount').textContent, /7 个平面/, '平面数应作为说明文字与总数同排')
   assert.equal(String(element('total').textContent), '561', '总数字仍在')
 })
+
+test('入口注入监听挂在 webCtx 上：宿主在 webServer 层 emit，挂在别处收不到', async () => {
+  const { attachWeb } = await import('../lib/web.js')
+
+  // 两条独立的监听总线：ctx 一条、webCtx 一条。宿主是在 webServer 这一层 emit 的，
+  // 所以只有挂在 webCtx 上的监听能收到。之前挂在 ctx 上，注入就永远不生效。
+  const bus = () => {
+    const handlers = []
+    return {
+      on(event, fn) { handlers.push({ event, fn }); return () => {} },
+      emit(event, ...args) { for (const h of handlers) if (h.event === event) h.fn(...args) },
+      count(event) { return handlers.filter((h) => h.event === event).length },
+    }
+  }
+  const rootBus = bus()
+  const webBus = bus()
+
+  const effect = (fn) => { const off = fn(); return typeof off === 'function' ? off : () => {} }
+  const ctx = {
+    on: rootBus.on, emit: rootBus.emit,
+    effect,
+    inject(deps, cb) { cb({ ...ctx, on: webBus.on, emit: webBus.emit, effect, webServer: { register: () => () => {} }, connection: { requestRejection: () => undefined } }) },
+  }
+
+  attachWeb(ctx, { backend: { async context() { return { ok: true, total: 0 } } } })
+
+  // 模拟宿主渲染 index.html 时的那次 emit
+  const table = []
+  webBus.emit('webserver/index-inject', table)
+  assert.equal(table.length, 1, `入口注入要能收到宿主的 emit，实际收到 ${table.length} 条`)
+  assert.equal(table[0].kind, 'script')
+  assert.equal(table[0].placement, 'body-end')
+  assert.match(String(table[0].text), /AURORIX_ENTRY/, '注入内容要是入口脚本')
+
+  // 挂在根 ctx 上就是那条坏路径：如果哪天有人改回去，这条断言会拦住
+  const wrong = []
+  rootBus.emit('webserver/index-inject', wrong)
+  assert.equal(rootBus.count('webserver/index-inject'), 0, '不该在根 ctx 上再挂一份（会和 webCtx 重复注入）')
+})
