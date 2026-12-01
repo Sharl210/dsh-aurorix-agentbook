@@ -388,3 +388,27 @@ test('Web 详情拒绝选项式与穿越式的记录标识，不把参数透给 
   assert.equal(backend.calls.vaultGet, 0, '被拒的请求不该碰后端')
   assert.equal(backend.calls.vaultPut, 0)
 })
+
+test('Web search 透传 searchLoose，页面据此注明放宽口径', async () => {
+  // 后端说这轮补过 OR：接口要把标志带出去，页面要写出来
+  const backend = makeBackend({
+    async search() { return { ok: true, total: 40, loose: true, items: [{ id: 'M-1', title: 't', plane: 'long_term', preview: 'p' }] } },
+  })
+  const handler = createWebHandler({ backend, connection: makeConnection() })
+  const r = await call(handler, makeRequest(`${PREFIX}/api/search`, { method: 'POST', body: { query: 'npm staged 占位' } }))
+  assert.equal(r.statusCode, 200)
+  const body = JSON.parse(r.body)
+  assert.equal(body.searchLoose, true, '接口必须带出 searchLoose')
+  assert.equal(body.searchTotal, 40)
+
+  // 没补 OR 时不带这个标志
+  const strict = makeBackend()
+  const h2 = createWebHandler({ backend: strict, connection: makeConnection() })
+  const r2 = await call(h2, makeRequest(`${PREFIX}/api/search`, { method: 'POST', body: { query: '记忆' } }))
+  assert.equal(JSON.parse(r2.body).searchLoose, false)
+
+  // 页面脚本里要读这个字段
+  const html = pageHtml('zh-CN')
+  assert.match(html, /s\.searchLoose === true/, '页面要读 searchLoose')
+  assert.match(html, /任意一词|任一词/, '页面要说明这是放宽后的口径')
+})
