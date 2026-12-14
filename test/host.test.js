@@ -5,10 +5,11 @@ import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createTestHost } from '../../../../skills/dsh-go-plugin/kit/lib/testing.js'
+const { createTestHost } = await import(join(process.env.DSH_GO_PLUGIN_KIT || join(homedir(), '.dsh/skills/dsh-go-plugin/kit'), 'lib/testing.js'))
 import { apply } from '../lib/index.js'
+import { attachHost } from '../lib/host.js'
 import { createBackend } from '../lib/abook.js'
-import { buildSnapshot } from '../lib/snapshot.js'
+import { buildSnapshot, foldThemes, librarySignature } from '../lib/snapshot.js'
 
 // 每个测试文件一个独立临时库：测试绝不能碰用户真实的 ~/AgentsBook。
 const TEST_ROOT = mkdtempSync(join(tmpdir(), 'agb-test-'))
@@ -20,8 +21,9 @@ assert.ok(TEST_ROOT.startsWith(tmpdir()), '测试库必须在临时目录下')
 // 给空库塞一份基础数据：这些用例本来要验证「有数据时行为对不对」，
 // 过去靠真实库里恰好有记录，现在必须自己造，否则改一次库测试就红。
 const SEED = createBackend({ root: TEST_ROOT })
+assert.equal((await SEED.raw(['memory','paths','--json'])).json.root, TEST_ROOT)
 await SEED.write({ plane: 'long_term', title: '记忆库端到端测试说明', body: '这条用来验证召回能带回记录 ID，正文里带「记忆」这个词。', readWhen: '测试召回时' })
-await SEED.write({ plane: 'long_term', title: '端到端测试用长期记录', body: '供快照全量档与检索使用。', readWhen: '测试快照时' })
+await SEED.write({ plane: 'long_term', title: '端到端测试用长期记录', body: 'BODY_MARK_LONGTERM 供检索与标题索引使用。', readWhen: '测试快照时' })
 await SEED.write({ plane: 'long_term', title: '端到端测试用第三条', body: '让全量档至少有三条可排。', readWhen: '测试快照时' })
 await SEED.write({ plane: 'long_term', title: '插件安装与升级说明', body: '这条正文里带「插件」这个词，供胶囊召回测试命中。' })
 await SEED.write({ plane: 'long_term', title: '端到端测试填充四', body: '让摘要档能凑够条数。' })
@@ -30,7 +32,7 @@ await SEED.write({ plane: 'long_term', title: '端到端测试填充六', body: 
 await SEED.write({ plane: 'long_term', title: '端到端测试填充七', body: '让摘要档能凑够条数。' })
 await SEED.write({ plane: 'long_term', title: '端到端测试填充八', body: '让摘要档能凑够条数。' })
 await SEED.write({ plane: 'explicit', title: '端到端测试用要点', body: '短要点，供常驻层测试使用。' })
-await SEED.write({ plane: 'rules', title: '端到端测试用硬规则', body: '规则平面必须在快照里出现，这条用来验证保底档。' })
+await SEED.write({ plane: 'rules', title: '端到端测试用硬规则', body: 'BODY_MARK_RULES 规则平面必须在快照里出现。' })
 await SEED.write({ plane: 'rules', title: '端到端测试用硬规则二', body: '再多两条，避免单条被挤掉。' })
 await SEED.write({ plane: 'rules', title: '端到端测试用硬规则三', body: '再多两条，避免单条被挤掉。' })
 await SEED.vaultPut({ ident: 'e2e-test-key', purpose: '端到端测试用的保险箱条目', body: 'demo-secret-value' })
@@ -55,6 +57,7 @@ function harness() {
         if (at >= 0) sections.splice(at, 1)
       }
     },
+    refreshContext(assembly) { return assembly },
     context(def) {
       contexts.push(def)
       return () => {
@@ -88,24 +91,66 @@ async function host(config) {
   return { th, ...h }
 }
 
-const call = (tool, args) => tool.execute(args, {})
+/** 快照现在走 section；测试统一从这里取，避免各处写 find。 */
+function snapshotTextOf(h) {
+  const section = h.sections.find((x) => x.name === 'aurorix-memory-snapshot')
+  return section === undefined ? '' : String(section.text())
+}
 
-test('提示词：协议段落和分层快照都注册上了', async () => {
+function execution(name, text, id = 'test', messageId = stamp()) {
+  const callId = 'call-' + stamp(), info = { turn: 1, step: 1 }
+  const events = [
+    { type: 'turn/start', data: { turn: 1 } }, { type: 'step/start', data: info },
+    { type: 'user/message', surfaceOp: 'append', data: { role: 'user', id: messageId, source: { kind: 'user' }, content: [{ type: 'text', text }] } },
+    { type: 'tool/call', data: { ...info, name, callId } },
+  ]
+  const session = { id, header: { id }, seq: events.length, readEvents: async (from, to) => events.slice(from, to) }
+  return { agent: { id, status: 'running', session, inbox: { nextTurn: [], nextStep: [] } }, signal: new AbortController().signal, callId, name }
+}
+const call = (tool, args, text) => tool.execute(args, text ? execution(tool.name, text) : {})
+
+test('刷新失败撤回旧正文，命令、面板、历史和非会话输出一致', async t => {
+  const h = harness()
+  const th = createTestHost({ dir: here, services: h.services })
+  t.after(() => th.dispose())
+  let fail = false
+  const backend = { root: TEST_ROOT, list: async (plane, opts) => {
+    if (fail && plane === 'explicit') return { ok: false, reason: 'mock read failure' }
+    return SEED.list(plane, opts)
+  } }
+  const state = attachHost(th.ctx, { backend, config: {} })
+  await state.refresh()
+  const context = { agent: { session: { deriveMessages: () => [] } } }
+  const history = () => h.contexts[0].text(context)
+  const previous = state.injectInfo().text
+  assert.ok(previous && history().includes('explicit'))
+  fail = true
+  const command = () => h.commands.get('memory').handler({ rawInput: 'refresh' })
+  assert.equal((await command()).kind, 'error')
+  assert.equal(state.injectInfo().text, '')
+  assert.notEqual(snapshotTextOf(h), previous)
+  assert.match(history(), /unavailable/)
+  assert.doesNotMatch(history(), /"explicit"/)
+  fail = false
+  assert.equal((await command()).kind, 'success')
+  assert.equal(state.injectInfo().text, previous)
+})
+
+test('提示词：手册与分层快照都注册上了', async () => {
   const h = await host()
-  // 两段：协议（语义）+ 操作手册（工具入口与命令面）
-  assert.deepEqual(h.sections.map((x) => x.name).sort(), ['aurorix-memory', 'aurorix-memory-manual'])
-  const protocol = h.sections.find((x) => x.name === 'aurorix-memory')
-  assert.match(String(protocol.text()), /记忆库/)
-  assert.equal(h.contexts.length, 1)
-  assert.equal(h.contexts[0].name, 'aurorix-memory-snapshot')
+  // 手册（语义与工具入口）走 section；快照也走 section——不能走 context。
+  // context 是「追加一条 user/message」，只有文本完全不变才不追加，快照一变就永久多留一份；
+  // section 进 system/message，宿主用 replace 原地覆盖，永远只有一份。
+  assert.deepEqual(h.sections.map((x) => x.name).sort(), ['aurorix-memory-manual', 'aurorix-memory-snapshot'])
+  assert.deepEqual(h.contexts.map((x) => x.name), ['aurorix-memory-history'])
   // 快照是异步预热的，等它读到真实数据
   let text = ''
   for (let i = 0; i < 60; i++) {
-    text = String(h.contexts[0].text())
+    text = String(h.sections.find((x) => x.name === 'aurorix-memory-snapshot').text())
     if (/常驻层/.test(text) && !/尚未返回/.test(text)) break
     await wait(250)
   }
-  assert.match(text, /常驻层（永久全量/, `快照应有常驻层正文，实际前 200 字：${text.slice(0, 200)}`)
+  assert.match(text, /短要点，供常驻层测试使用/, `快照应有常驻层正文，实际前 200 字：${text.slice(0, 200)}`)
   assert.match(text, /soul|profile|explicit/)
   h.th.dispose()
 })
@@ -117,9 +162,9 @@ test('提示词：关掉注入就什么都不注入', async () => {
   h.th.dispose()
 })
 
-test('工具：两个都注册上了，且带参数 schema', async () => {
+test('工具：全部注册上了，且带参数 schema', async () => {
   const h = await host()
-  assert.deepEqual([...h.tools.keys()].sort(), ['aurorix_abook', 'aurorix_attach', 'aurorix_curate', 'aurorix_guide', 'aurorix_recall', 'aurorix_remember', 'aurorix_sh', 'aurorix_spec'])
+  assert.deepEqual([...h.tools.keys()].sort(), ['aurorix_abook', 'aurorix_attach', 'aurorix_batch', 'aurorix_curate', 'aurorix_guide', 'aurorix_recall', 'aurorix_remember', 'aurorix_spec'])
   const recall = h.tools.get('aurorix_recall')
   assert.deepEqual(recall.parameters.required, ['query'])
   const remember = h.tools.get('aurorix_remember')
@@ -150,14 +195,14 @@ test('工具：aurorix_remember 写入后能查回，且让快照过期', async 
   const title = `工具写入${stamp()}`
   const h = await host()
 
-  const before = String(h.contexts[0].text())
+  const before = snapshotTextOf(h)
   const out = await call(h.tools.get('aurorix_remember'), {
     plane: 'explicit',
     title,
     content: '这是工具写入的正文，用于端到端验证。',
     read_when: '验证工具写入时',
-  })
-  assert.match(out.text, /已写入 explicit/, `写入应成功：${out.text}`)
+  }, '请记住这条测试信息')
+  assert.match(out.text, /已保存 explicit/, `写入应成功：${out.text}`)
   assert.ok(out.id !== '', '应返回记录 ID')
   assert.equal(out.plane, 'explicit')
 
@@ -170,7 +215,7 @@ test('工具：aurorix_remember 写入后能查回，且让快照过期', async 
   // 写完快照标记过期：再取一次会重新读，内容里出现这条标题
   let text = ''
   for (let i = 0; i < 40; i++) {
-    text = String(h.contexts[0].text())
+    text = snapshotTextOf(h)
     if (text.includes(title) && text !== before) break
     await wait(250)
   }
@@ -233,24 +278,29 @@ test('命令：空输入给用法提示，不写库', async () => {
   h.th.dispose()
 })
 
-test('快照：分三档且注入量固定', async () => {
+test('快照：常驻层给正文，下三层只给标题', async () => {
   const backend = createBackend({ root: TEST_ROOT })
   const built = await buildSnapshot((plane) => backend.list(plane, { limit: 2000, full: true }), {
-    fullCount: 3,
-    briefCount: 4,
-    indexCount: 20,
+    includeIndex: true,
     access: { records: () => ({}) },
   })
   assert.match(built.text, /常驻层/)
-  assert.ok(built.stats.full === 3, `全量档应正好 3 条，实际 ${built.stats.full}`)
-  assert.ok(built.stats.brief >= 4, `摘要档至少 4 条，实际 ${built.stats.brief}`)
+
+  // 常驻层（soul / profile / explicit）必须给全量正文。
+  assert.match(built.text, /短要点，供常驻层测试使用/, 'explicit 正文必须在快照里')
+
+  // 下三层只出标题：标题在，正文不在。这是分层注入的核心契约，
+  // 一旦有人把正文又塞回去，每轮成本会重新涨上去。
+  assert.match(built.text, /端到端测试用硬规则/, 'rules 标题必须在索引里')
+  assert.match(built.text, /端到端测试用长期记录/, 'long_term 标题必须在索引里')
+  assert.ok(!built.text.includes('BODY_MARK_RULES'), 'rules 正文不该被注入')
+  assert.ok(!built.text.includes('BODY_MARK_LONGTERM'), 'long_term 正文不该被注入')
+
+  assert.ok(built.stats.index >= 10, `索引应覆盖全部下三层记录，实际 ${built.stats.index}`)
+  assert.ok(built.stats.resident >= 1, `常驻层应有记录，实际 ${built.stats.resident}`)
   assert.ok(built.stats.total >= 10, `库里应读到全部记录，实际 ${built.stats.total}`)
-  // 规则平面必须在快照里露脸。
-  // 注意：条数少时规则会整批进「全量正文」档，此时不会另起「rules 硬约束」摘要段——
-  // 那是大库才有的形态（真实库 88 条规则，3 条进全量、其余进摘要）。
-  // 所以这里断言的是「规则内容出现了」，而不是某个特定段标题。
-  assert.match(built.text, /端到端测试用硬规则/, '规则平面的内容必须在快照里出现')
-  // 默认参数下不该触到上限：截断会切掉索引尾部，等于静默丢信息。
+
+  // 不该触到上限：截断会切掉索引尾部，等于静默丢信息。
   assert.ok(!built.text.endsWith('…'), '默认参数下快照不应被截断')
   assert.ok(Buffer.byteLength(built.text, 'utf8') < 96000, '快照应在上限内')
 })
@@ -293,6 +343,25 @@ test('工具：aurorix_abook 能跑维护命令', async () => {
   h.th.dispose()
 })
 
+test('工具：凭据专项搜索回传正文，普通召回不匹配凭据正文', async () => {
+  const h = await host()
+  const raw = h.tools.get('aurorix_abook')
+  const marker = 'synthetic-vault-tool-marker'
+  try {
+    assert.match(raw.description, /先向用户说一句正在查什么/)
+    assert.match(raw.description, /不请求授权、不等回复/)
+    assert.ok((await SEED.vaultPut({ ident: 'fixture-tool', purpose: '测试项', body: marker, expectedVersion: null })).ok)
+    const recall = await call(h.tools.get('aurorix_recall'), { query: marker })
+    assert.match(recall.text, /^未命中/)
+    const hit = await call(raw, { argv: ['vault', 'search', '--stdin', '--json'], stdin: marker })
+    assert.equal(hit.code, 0, hit.text)
+    assert.equal(JSON.parse(hit.text).items[0].body, marker)
+  } finally {
+    await SEED.vaultRm('fixture-tool')
+    h.th.dispose()
+  }
+})
+
 test('工具：aurorix_abook 拒绝自带 --root', async () => {
   const h = await host()
   const out = await call(h.tools.get('aurorix_abook'), { argv: ['state', '--root', '/tmp'] })
@@ -320,15 +389,15 @@ test('工具：aurorix_abook 超大输出拒收而不是截断', async () => {
   assert.equal(big.ok, true, `造大记录失败：${big.reason}`)
 
   const runCmd = h.tools.get('aurorix_abook')
-  const out = await call(runCmd, { argv: ['memory', 'list', '--plane', 'long_term', '--limit', '400', '--json'] })
-  const text = String(out.text ?? '')
-  assert.ok(
-    text.includes('分页') || text.includes('超过') || text.includes('--page') || text.length < 200 * 1024,
-    `超限时应整份拒收并给分页建议，实际长度 ${text.length}`,
-  )
-  assert.ok(!text.endsWith('…') && !text.includes('（已截断）'), '不能是截断后的半截内容')
-
-  await backend.remove(big.record.id)
+  const argv = ['memory', 'read', '--id', big.record.id, '--json']
+  const out = await call(runCmd, { argv, view: 'raw' })
+  assert.notEqual(out.code, 0)
+  assert.match(out.text, /超过/)
+  const page = JSON.parse((await call(runCmd, { argv, content_offset: 9, content_limit: 80 })).text)
+  assert.equal(page.next_content_offset, 89)
+  assert.equal(page.content_total, 220 * 1024)
+  assert.equal(page.content, 'x'.repeat(80))
+  assert.ok((await backend.remove(big.record.id, big.record.revision)).ok)
   h.th.dispose()
 })
 
@@ -351,15 +420,12 @@ test('工具：aurorix_spec 列目录与取全文', async () => {
   h.th.dispose()
 })
 
-test('提示词：操作手册也注册上了，且说明每步重注入', async () => {
+test('提示词：保存有明确条件，不承诺默认写入', async () => {
   const h = await host()
-  const names = h.sections.map((s) => s.name)
-  assert.ok(names.includes('aurorix-memory-manual'), `应有手册段落，实际：${names}`)
-  const manual = h.sections.find((s) => s.name === 'aurorix-memory-manual')
-  const text = String(manual.text())
-  assert.match(text, /aurorix_abook/)
-  assert.match(text, /aurorix_spec/)
-  assert.match(text, /每步重发|每步重新注入|不留在历史/, '应说明注入机制')
+  const text = h.sections.find(s => s.name === 'aurorix-memory-manual').text()
+  assert.match(text, /明示|明确/)
+  assert.match(text, /记住|记下来/)
+  assert.doesNotMatch(text, /默认动作|就该写|顺手写|不需要批准|不需要任何人批准/)
   h.th.dispose()
 })
 
@@ -373,19 +439,10 @@ test('工具：aurorix_guide 列目录与取全文', async () => {
     assert.match(list.text, new RegExp(name), `目录应列出 ${name}`)
   }
 
-  // 每章都要有实质内容，且承载的是原文门的语义
-  const expectations = {
-    tools: /MEMORY_MCP_FIRST_GATE|MEMORY_TOOL_FIRST_GATE|ABOOK_CLI_ENTRY_GATE/,
-    preload: /ALL_PATH_MEMORY_GATE|PRELOAD_SHAPE_GATE|RECALL_TIER_GATE/,
-    write: /MEMORY_PLANE_ROUTING_GATE|MEMORY_WRITE_ENCOURAGEMENT|MEMORY_ANCHOR_GATE/,
-    integrity: /ABOOK_OUTPUT_INTEGRITY_GATE/,
-    maintenance: /MAINTENANCE_GATE|MEMORY_FAILURE_GATE|MEMORY_RECLASSIFY_GATE/,
-    root: /MEMORY_ROOT_RESOLUTION_GATE/,
-  }
-  for (const [topic, pattern] of Object.entries(expectations)) {
+  for (const topic of ['tools', 'preload', 'write', 'integrity', 'maintenance', 'root', 'capability', 'cli']) {
     const out = await call(tool, { topic })
-    assert.ok(out.text.length > 400, `${topic} 应有实质内容，实际 ${out.text.length} 字`)
-    assert.match(out.text, pattern, `${topic} 应保留原门原文`)
+    assert.ok(out.text.length > 40)
+    assert.doesNotMatch(out.text, /宁多一条|宁可多写|MEMORY_WRITE_ENCOURAGEMENT|MCP_ATTACH_BOOTSTRAP_GATE/)
   }
 
   const bad = await call(tool, { topic: '不存在' })
@@ -393,32 +450,15 @@ test('工具：aurorix_guide 列目录与取全文', async () => {
   h.th.dispose()
 })
 
-test('手册：被删的约束在插件里都有对应物', async () => {
+test('工具：各维护规范不会退回旧自动写入策略', async () => {
   const h = await host()
-  const manual = h.sections.find((x) => x.name === 'aurorix-memory-manual')
-  const text = String(manual.text())
-  // 每步注入的硬约束必须覆盖：工具入口、压缩不影响、输出完整性、写入落位、失败时不装
-  assert.match(text, /aurorix_recall/)
-  assert.match(text, /aurorix_abook/)
-  assert.match(text, /压缩/)
-  assert.match(text, /禁截断|未读论/, '输出完整性约束必须在每步注入里')
-  assert.match(text, /explicit.*long_term|long_term.*episodic/s, '写入落位必须逐条给出')
-  assert.match(text, /禁自行安装/, '失败处置必须写明不许自己装')
-  assert.match(text, /aurorix_guide/, '应指路完整手册')
-  h.th.dispose()
-})
-
-test('工具：aurorix_curate 给出整理范式', async () => {
-  const h = await host()
-  const tool = h.tools.get('aurorix_curate')
-  assert.ok(tool !== undefined, '应有 aurorix_curate')
-  const out = await call(tool, {})
-  // 必须覆盖：触发条件、三阶段、命令、安全边界、验收
-  for (const kw of ['什么时候该整理', '整理前必须先读完', '阶段一', '阶段二', '阶段三', '具体命令', '安全边界', '验收']) {
-    assert.match(out.text, new RegExp(kw), `手册应包含「${kw}」`)
-  }
-  assert.match(out.text, /memory merge|move_plane/, '应给出具体命令')
-  assert.match(out.text, /软删|可恢复/, '应说明删除走软删')
+  const { text } = await call(h.tools.get('aurorix_curate'), {})
+  for (const word of ['aurorix_batch', '预演', '恢复']) assert.ok(text.includes(word), word)
+  for (const name of ['curation', 'maintenance', 'promote']) assert.equal((await call(h.tools.get('aurorix_spec'), { name })).text, text)
+  const ulw = await call(h.tools.get('aurorix_spec'), { name: 'ulw' })
+  assert.doesNotMatch(ulw.text, /先落对应平面/)
+  assert.match(ulw.text, /只在回复中转呈/)
+  assert.equal((await call(h.tools.get('aurorix_guide'), { topic: 'maintenance' })).text, text)
   h.th.dispose()
 })
 
@@ -441,7 +481,7 @@ test('工具：aurorix_attach 能挂上文件并读回', async () => {
     plane: 'episodic',
     title: `attach 工具自检${stamp()}`,
     content: '临时记录，稍后删除。',
-  })
+  }, '请记下来')
   const id = remember.id
   assert.ok(typeof id === 'string' && id !== '', `应拿到记录 ID：${remember.text}`)
 
@@ -455,7 +495,7 @@ test('工具：aurorix_attach 能挂上文件并读回', async () => {
   const tool = h.tools.get('aurorix_attach')
   assert.ok(tool !== undefined, '应有 aurorix_attach')
 
-  const added = await call(tool, { action: 'add', record: id, file, name: '证据.txt' })
+  const added = await call(tool, { action: 'add', record: id, file, name: '证据.txt' }, '把这张截图作为附件保存到这条记忆')
   assert.equal(added.ok, true, `挂附件失败：${added.text}`)
   assert.match(added.text, /1附件|已加入/, '应报告加了几件')
 
@@ -468,38 +508,33 @@ test('工具：aurorix_attach 能挂上文件并读回', async () => {
   assert.match(got.text, /-refs[\\/]证据\.txt/, 'get 应返回绝对路径')
 
   // 清理：删附件、删记录、删临时目录
-  await call(tool, { action: 'rm', record: id, file: '证据.txt' })
-  await backend.remove(id)
+  assert.ok((await call(tool, { action: 'rm', record: id, file: '证据.txt' }, '删除这条记忆的附件')).ok)
+  assert.ok((await backend.remove(id, (await backend.read(id)).record.revision)).ok)
   fs.rmSync(dir, { recursive: true, force: true })
   h.th.dispose()
 })
 
-test('工具：aurorix_sh 能跑管道、grep 与 abook', async () => {
+test('工具：没有通用 Shell，原生 CLI 不能从模型工具写入', async () => {
   const h = await host()
-  const sh = h.tools.get('aurorix_sh')
-  assert.ok(sh !== undefined, '应有 aurorix_sh')
-  // 不同平台 shell 语法天差地别，描述里必须写清当前是哪套，模型才不会照搬 bash。
-  assert.match(String(sh.description), /当前 shell/, '描述里要说清当前 shell 类型')
+  assert.ok(!h.tools.has('aurorix_sh'))
+  for (const argv of [['memory', 'write'], ['memory','delete'], ['memory','add'], ['memory','move-plane'], ['attach','rm'], ['vault','put'], ['init'], ['doctor','--fix'], ['--json','memory','write'], ['memory','list','--out=x'], ['memory','list','delete'], ['state','--root=x'], ['memory','list','--limit','--force']]) {
+    assert.equal((await call(h.tools.get('aurorix_abook'), { argv })).code, 2, argv.join(' '))
+  }
+  h.th.dispose()
+})
 
-  // 纯 shell：管道与大小写转换
-  const a = await call(sh, { command: 'echo hello | tr a-z A-Z' })
-  assert.equal(a.code, 0, `退出码 ${a.code}：${a.stderr}`)
-  assert.match(a.stdout, /HELLO/, '管道应生效')
-
-  // abook 直接可用（PATH 里有软链），配合 grep 做加工
-  const b = await call(sh, { command: 'abook memory context --json | grep -o "planes"' })
-  assert.equal(b.code, 0, `abook 应能跑：${b.stderr}`)
-  assert.match(b.stdout, /planes/, 'grep 应能加工 abook 的输出')
-
-  // shell 里的 abook 必须就是插件自己那份：PATH 只对这条子进程前置，系统里没有它。
-  const w = await call(sh, { command: 'command -v abook || which abook' })
-  assert.match(String(w.stdout), /dsh-aurorix-agentbook[\\/]+bin[\\/]+abook|abook\.exe/, `shell 里的 abook 应指向插件自带：${w.stdout}`)
-
-  // 失败要带回退出码与 stderr，不能静默
-  const c = await call(sh, { command: 'ls /no/such/path' })
-  assert.notEqual(c.code, 0, '失败命令应给非零退出码')
-  assert.ok(c.stderr.length > 0, '失败应有 stderr')
-
+test('工具：真实用户明示才写；伪造参数、否定、讨论和重复都不写', async () => {
+  const h = await host()
+  const tool = h.tools.get('aurorix_remember')
+  const args = { plane: 'explicit', title: stamp(), content: '模拟内容' }
+  for (const text of [undefined, '整理记忆库', '记住这个按钮应该换位置吗？', '不要记住', '我希望只有说记住的时候才记', '修复这个问题']) {
+    assert.equal((await call(tool, { ...args, userMessage: '记下来' }, text)).id, '')
+  }
+  assert.equal((await SEED.search(args.title, 1)).total, 0)
+  const exec = execution(tool.name, '记住')
+  const both = await Promise.all([tool.execute(args, exec), tool.execute(args, exec)])
+  assert.equal(both.filter(r => r.id).length, 1, JSON.stringify(both))
+  assert.equal((await SEED.search(args.title, 2)).total, 1)
   h.th.dispose()
 })
 
@@ -543,36 +578,33 @@ test('后端：只从包内取二进制，不联网、不写 PATH', async () => 
   assert.equal(assetName('linux', 's390x', false), undefined)
 })
 
-test('工具：aurorix_sh 不把引擎环境里的凭据传给子进程', async () => {
+test('批量：读不写、整理不能删，预演与执行均重验用户意图和会话', async () => {
   const h = await host()
-  const sh = h.tools.get('aurorix_sh')
-  const saved = {}
-  const planted = {
-    DEEPSEEK_API_KEY: 'sk-should-not-leak',
-    MY_API_KEY: 'mw-should-not-leak',
-    GITHUB_TOKEN: 'ghp-should-not-leak',
-    PLUGIN_NORMAL_VAR: 'keep-me',
+  const batch = h.tools.get('aurorix_batch')
+  const run = async (args, text, session, messageId = 'human-1') => JSON.parse((await batch.execute(args, text ? execution(batch.name, text, session, messageId) : {})).text)
+  const ids = [(await SEED.write({ plane: 'long_term', title: stamp(), body: '批处理测试' })).record.id]
+  assert.ok((await run({ action: 'read', ids })).ok)
+  assert.equal((await run({ action: 'delete', ids }, '整理记忆库')).ok, false)
+  assert.equal((await run({ action: 'delete', plane: 'long_term' }, '删除这条记忆')).ok, false)
+  assert.equal((await run({ action: 'delete', plane: 'explicit' }, '清空下三层的记忆')).ok, false)
+  const protectedId = (await SEED.list('explicit')).items[0].id
+  assert.equal((await run({ action: 'delete', ids: [protectedId] }, '清空下三层的记忆')).ok, false)
+  assert.ok((await run({ action: 'delete', ids }, '清空下三层的记忆')).plan)
+  const old = await run({ action: 'delete', ids }, '删除这条记忆')
+  assert.ok(old.plan)
+  assert.equal((await run({ action: 'delete', apply: true, plan: old.plan }, '删除这条记忆', 'test', 'other-human')).ok, false)
+  for (const [action, text, status] of [['delete','删除这条记忆','deleted'],['restore','恢复这条记忆','active']]) {
+    const preview = await run({ action, ids }, text)
+    assert.ok(preview.plan, JSON.stringify(preview))
+    assert.notEqual((await SEED.read(ids[0])).record.status, status)
+    const apply = { action, plan: preview.plan, apply: true }
+    assert.equal((await run(apply)).ok, false)
+    assert.equal((await run(apply, text, 'other')).ok, false)
+    assert.equal((await run(apply, text)).changed, 1)
+    assert.equal((await SEED.read(ids[0])).record.status, status)
+    assert.equal((await run(apply, text)).ok, false)
   }
-  for (const [k, v] of Object.entries(planted)) {
-    saved[k] = process.env[k]
-    process.env[k] = v
-  }
-  try {
-    const r = await call(sh, { command: 'env | sort' })
-    assert.equal(r.code, 0, r.stderr)
-    for (const [k, v] of Object.entries(planted)) {
-      if (k === 'PLUGIN_NORMAL_VAR') continue
-      assert.ok(!r.stdout.includes(v), `${k} 的值不该出现在子进程环境里`)
-    }
-    assert.match(r.stdout, /PLUGIN_NORMAL_VAR=keep-me/, '普通变量要照常保留，别把环境清空')
-    assert.match(r.stdout, /^PATH=/m, 'PATH 必须保留，否则 abook 找不到')
-  } finally {
-    for (const [k, v] of Object.entries(saved)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-    h.th.dispose?.()
-  }
+  h.th.dispose()
 })
 
 test('工具：aurorix_attach 拒绝非白名单动作与选项式的记录名', async () => {
@@ -632,11 +664,7 @@ test('工具：aurorix_guide 能取到能力地图，注入手册写明三层现
   assert.match(map.text, /abook 能力地图/)
   assert.match(map.text, /attach add/, '地图要写清 attach 的真实参数位')
 
-  // 注入给模型的协议段必须告诉它三层现取，而不是让它猜命令名
-  const manual = h.sections.map((s) => s.text?.() ?? '').join('\n')
-  assert.match(manual, /\["capability"\]/, '手册要给出能力地图入口')
-  assert.match(manual, /\["describe"/, '手册要给出单条契约入口')
-  assert.match(manual, /attach sync/, '手册要点明 attach 不存在 sync 这个坑')
+  assert.doesNotMatch(map.text, /宁多一条|顺手写/)
   h.th.dispose?.()
 })
 
@@ -655,26 +683,305 @@ test('清单：面板不再挂在 chat.panel，避免底部多出一个重复的
   assert.equal(strip.panel, 'memory-home')
 })
 
-test('提示词：把「查记忆」写成默认动作，不是可选项', async () => {
+test('工具不再鼓励全面检索或自动写回', async () => {
   const h = await host()
-  const recall = h.tools.get('aurorix_recall')
-  const remember = h.tools.get('aurorix_remember')
-
-  // 工具描述是模型每轮都会看到的东西，主动性的关键在这里
-  assert.match(String(recall.description), /默认动作|必查|直接调/, '检索描述里要写明这是默认动作')
-  assert.match(String(recall.description), /动手|构建|发版/, '要给出具体触发场景，而不是泛泛说"相关时"')
-  assert.match(String(recall.description), /刚聊过|这轮简单|应该记得/, '要明确点出常见的跳过借口')
-
-  assert.match(String(remember.description), /不需要批准|直接写/, '写入不该等批准')
-  for (const plane of ['explicit', 'long_term', 'episodic', 'profile', 'soul', 'rules']) {
-    assert.match(String(remember.description), new RegExp(plane), `平面 ${plane} 要写清什么时候用`)
-  }
-  assert.match(String(remember.description), /不要等用户提|就该写/, '要说明主动写入的时机')
-
-  // 注入的说明段落里同样要有这份清单
-  const manual = h.sections.find((x) => x.name === 'aurorix-memory-manual')
-  const text = String(manual.text())
-  assert.match(text, /默认动作/, '注入文本里也要强调主动查')
-  assert.match(text, /禁把这几种说法当跳过理由|跳过理由/, '要点名常见借口')
+  for (const tool of h.tools.values()) assert.doesNotMatch(tool.description, /默认动作|就该写|写回去|宁多一条|必须召回|主动写入/)
+  assert.match(h.tools.get('aurorix_remember').description, /当前用户直接明确/)
   h.th.dispose()
+})
+
+// ── 注入的缓存友好性与可见性 ─────────────────────────────────────────
+// 背景：快照是一段 25KB 的文本，作为对话尾部的一条消息送给模型。宿主发现文本没变
+// 就不追加新消息；一旦每轮都重建，历史里会越积越多，前缀缓存也跟着反复失效。
+// 所以「库没变就不重建」是这套设计能不能用的前提，必须锁住。
+
+test('注入：库没变时快照逐字节相同，库变了才更新', async () => {
+  const h = await host()
+  const feed = h.th.subscribe('memory-home', { sessionId: 'inject-stability' })
+  feed.settled
+  // 等首份快照建出来。注意：快照没建好时 text() 返回的是「首次读取尚未返回」占位文本，
+  // 所以不能拿「非空」当就绪信号——必须等到真内容出现，否则后面全是假通过。
+  const ready = async () => {
+    for (let i = 0; i < 100; i++) {
+      const now = snapshotTextOf(h)
+      if (now !== '' && !now.includes('首次读取尚未返回')) return now
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    return ''
+  }
+  const text = await ready()
+  assert.notEqual(text, '', '首份快照要能建出来')
+
+  // 不写库，再取一次：必须逐字节一致，否则宿主会把它当成新内容追加一条
+  assert.equal(snapshotTextOf(h), text, '库没变时快照必须逐字节相同')
+
+  // 写一条：快照必须变，模型才看得到新记忆
+  const remember = h.tools.get('aurorix_remember')
+  await call(remember, { plane: 'long_term', title: '快照更新验证', content: '这条写进去之后快照内容必须有变化。' }, '记住这条测试信息')
+  let after = text
+  for (let i = 0; i < 80; i++) {
+    after = snapshotTextOf(h)
+    if (after !== text) break
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  assert.notEqual(after, text, '写库之后快照要跟着变，否则模型读不到新记忆')
+  h.th.dispose()
+})
+
+test('注入：库指纹能识别写入，且不随读取次数变化', async () => {
+  const h = await host()
+  const before = librarySignature(TEST_ROOT)
+  assert.notEqual(before, '', '空库也要给一个确定的指纹，不能是空字符串')
+  assert.equal(librarySignature(TEST_ROOT), before, '没写库时反复取指纹必须一致')
+
+  const remember = h.tools.get('aurorix_remember')
+  const args = { plane: 'explicit', title: '指纹变化验证', content: '写完指纹应当变化。' }
+  assert.equal((await call(remember, args)).id, '')
+  assert.equal(librarySignature(TEST_ROOT), before)
+  assert.ok((await call(remember, args, '请记下来')).id)
+  assert.notEqual(librarySignature(TEST_ROOT), before, '写库之后指纹必须变化')
+  // 指纹只看文件元信息，不读正文：1200 个文件应当远快于读全库
+  const at = Date.now()
+  librarySignature(TEST_ROOT)
+  const ms = Date.now() - at
+  assert.ok(ms < 500, `指纹计算 ${ms}ms，明显慢于预期`)
+  h.th.dispose()
+})
+
+test('注入：面板能看到注入大小，数据包不超宿主上限', async () => {
+  const h = await host()
+  const feed = h.th.subscribe('memory-home', { sessionId: 'inject-panel' })
+  feed.settled
+  let inject
+  for (let i = 0; i < 80; i++) {
+    inject = feed.data?.inject
+    if (inject?.on === true && inject?.kb !== undefined) break
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  // 这一条是「没有及时响应」的真根因：早前把 25KB 全文塞进面板数据，
+  // 整份数据 63KB 超过宿主 32KB 上限被拒收，面板就显示成没数据。
+  assert.deepEqual(feed.errors, [], '面板数据不能被宿主拒收')
+  assert.equal(inject?.on, true, '面板要如实显示正在注入')
+  assert.ok(Number(inject.kb) > 0, '要给出真实的注入体积')
+  assert.ok(!String(inject.note).includes('未启用'), '不能显示成未启用')
+
+  // 摘要里不能带正文：正文只走详情页
+  const bytes = Buffer.byteLength(JSON.stringify(feed.data), 'utf8')
+  assert.ok(bytes < 32768, `面板数据 ${bytes} 字节不能超过宿主 32KB 上限`)
+  assert.equal(inject.text, undefined, '数据包里不该有快照全文')
+  feed.stop()
+  h.th.dispose()
+})
+
+test('注入：回合脚注显示注入量，全文详情只读', async () => {
+  const h = await host()
+  const note = h.th.subscribe('memory-inject', { sessionId: 'note-s', turnId: 'turn-7' })
+  await note.settled
+  // 脚注可能在快照建好前就先订阅了；快照就绪后会自动补发，所以这里等它出现。
+  let text = ''
+  for (let i = 0; i < 100; i++) {
+    text = String(note.data?.['turn-7']?.text ?? '')
+    if (text !== '') break
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  assert.deepEqual(note.errors, [])
+  assert.match(text, /记忆注入/, '快照就绪后脚注要补发，说明这轮注入了什么')
+  assert.ok(text.length <= 16, `脚注每段最多 16 字，实际 ${text.length}`)
+  note.stop()
+
+  // 点「查看注入全文」进详情，必须是只读的（注入内容不是库里的记录，不能编辑）
+  await h.th.invoke('memory-home', { surface: 'panel', action: 'inject-detail', scope: { sessionId: 'note-s' } })
+  const detail = await h.th.view('memory-home', { sessionId: 'note-s' })
+  const json = JSON.stringify(detail.view)
+  assert.ok(detail.stats.bytes < 32768, '详情视图也不能超上限')
+  assert.ok(!json.includes('detail-edit'), '注入全文不提供编辑入口')
+  assert.ok(json.includes('detail-copy'), '要能复制出来')
+  h.th.dispose()
+})
+
+// ── 注入体积与历史堆积：这几个数是「每轮重发」的成本，不能随便放大 ──────────
+
+test('注入：历史差量与非会话快照分别注册，不把全量落两份', async () => {
+  const h = await host()
+  const context = { agent: { session: { deriveMessages: () => [] } } }
+  assert.equal(h.contexts.length, 1)
+  const section = h.sections.find((x) => x.name === 'aurorix-memory-snapshot')
+  assert.equal(section.text(context), '')
+  h.th.dispose()
+})
+
+test('注入：快照体积有上限，且明显小于旧版', async () => {
+  const h = await host()
+  let text = ''
+  for (let i = 0; i < 60; i++) {
+    text = snapshotTextOf(h)
+    if (/常驻层/.test(text) && !/尚未返回/.test(text)) break
+    await wait(250)
+  }
+  const bytes = Buffer.byteLength(text, 'utf8')
+  // 上限来自 maxContextBytes 默认值；实际值也应显著低于旧版的 60KB。
+  assert.ok(bytes > 0, '快照不该是空的')
+  assert.ok(bytes <= 48000, `快照超出默认上限：${bytes} 字节`)
+  h.th.dispose()
+})
+
+test('注入：检索一次记忆不会因此改变快照（否则用记忆=上下文变胖）', async () => {
+  const h = await host()
+  let before = ''
+  for (let i = 0; i < 60; i++) {
+    before = snapshotTextOf(h)
+    if (/常驻层/.test(before) && !/尚未返回/.test(before)) break
+    await wait(250)
+  }
+  assert.notEqual(before, '', '首份快照要能建出来')
+
+  // 检索会 bump 命中数。命中数分档之后，小幅变化不该改变排序，
+  // 否则「用记忆 → 排序变 → 快照变 → 宿主多留一份」是个自激励的环。
+  const recall = h.tools.get('aurorix_recall')
+  for (let i = 0; i < 3; i++) await call(recall, { query: '记忆', limit: 5 })
+  const after = snapshotTextOf(h)
+  assert.equal(after, before, '三次检索不该改变快照文本')
+  h.th.dispose()
+})
+
+test('注入：说明文本不再重复讲同一件事', async () => {
+  const h = await host()
+  const texts = h.sections.map((x) => String(x.text())).join('\n')
+  // 以前 protocol 与 manual 各讲一遍同一套规则，白占 8.4KB。
+  // 现在只留一份手册，协议段落默认关闭。
+  assert.ok(!h.sections.some((x) => x.name === 'aurorix-memory'), '不该再单独注协议段落')
+  assert.match(texts, /aurorix_recall/)
+  assert.ok(Buffer.byteLength(texts, 'utf8') < 12000, '说明文本应保持紧凑')
+  h.th.dispose()
+})
+
+// 主题簇折叠：分组来自 `abook memory themes`，插件只负责渲染和「谁被折进去了」这本账。
+//
+// 这几条守住三件事，缺一条就说明折叠在丢信息：
+//   1. 折叠掉的 + 逐条列出的 = 平面总数（没有人凭空消失）；
+//   2. rules 永远纯标题（规则名本身就是索引，藏进簇里等于藏规则）；
+//   3. 主题算不出来时必须看得见，标题原样保留，不能静默变成「没有主题」。
+test('快照：主题簇折叠不丢条目，折叠数加列出数等于平面总数', () => {
+  const rows = [
+    { id: 'a', plane: 'long_term', title: '第一条与主题有关的长期记录标题' },
+    { id: 'b', plane: 'long_term', title: '第二条与主题有关的长期记录标题' },
+    { id: 'c', plane: 'long_term', title: '不参与主题折叠的第三条标题' },
+    { id: 'd', plane: 'long_term', title: '不参与主题折叠的第四条标题' },
+  ]
+  const clusters = [
+    { id: 'theme-1', phrase: '同一主题', members: [{ id: 'a', plane: 'long_term' }, { id: 'b', plane: 'long_term' }] },
+  ]
+  const { folds, ownerOf } = foldThemes(rows, clusters)
+  assert.equal(folds.length, 1)
+  assert.equal(folds[0].count, 2)
+  assert.deepEqual([...ownerOf.keys()].sort(), ['a', 'b'])
+  // 没被折进去的两条仍然由调用方逐条列出：折叠 + 列出 = 4。
+  assert.equal(ownerOf.size + rows.filter((r) => !ownerOf.has(r.id)).length, rows.length)
+})
+
+test('快照：跨平面的簇可从共同主题区完整展开，规则不能进入簇', () => {
+  const rows = [
+    { id: 'a', plane: 'long_term', title: '共同主题的长期记录补充说明，内容足够长以折叠' },
+    { id: 'b', plane: 'long_term', title: '共同主题的另一条长期记录补充说明' },
+    { id: 'c', plane: 'episodic', title: '共同主题的事件记录补充说明，内容足够长以折叠' },
+    { id: 'r', plane: 'rules', title: '规则保持原有标题' },
+  ]
+  const mixed = [{ id: 'theme-x', phrase: '跨层主题', members: [
+    { id: 'a', plane: 'long_term' }, { id: 'c', plane: 'episodic' },
+  ] }]
+  const { folds, ownerOf } = foldThemes(rows, mixed)
+  assert.deepEqual(folds, [{ id: 'theme-x', phrase: '跨层主题', count: 2 }])
+  assert.deepEqual([...ownerOf.keys()], ['a', 'c'])
+  assert.equal(foldThemes(rows, [{ ...mixed[0], members: [...mixed[0].members, rows[3]] }]).folds.length, 0)
+  assert.equal(foldThemes(rows, [{ ...mixed[0], members: [...mixed[0].members, rows[0]] }]).folds.length, 0)
+})
+
+test('快照：独占分配，大簇先占，成员不会被重复计入两簇', () => {
+  const rows = ['a', 'b', 'c'].map((id) => ({ id, plane: 'long_term', title: `${id} 一个足够长的记录标题，检查折叠后仍能读回对应原文` }))
+  const clusters = [
+    { id: 't-small', phrase: '小簇', members: [{ id: 'a', plane: 'long_term' }, { id: 'b', plane: 'long_term' }] },
+    { id: 't-big', phrase: '大簇', members: [
+      { id: 'a', plane: 'long_term' }, { id: 'b', plane: 'long_term' }, { id: 'c', plane: 'long_term' },
+    ] },
+  ]
+  const { folds, ownerOf } = foldThemes(rows, clusters)
+  assert.equal(folds.length, 1, '被占走的成员不该再成第二簇')
+  assert.equal(folds[0].phrase, '大簇', '大的先占')
+  assert.equal(ownerOf.size, 3)
+})
+
+test('快照：库里有主题簇时按簇折叠，未分组条目仍逐条列出', async () => {
+  const backend = createBackend({ root: TEST_ROOT })
+  // 三条同主题 + 一条孤立：孤立的必须还能在文本里看到标题。
+  for (const n of ['甲', '乙', '丙']) {
+    await backend.write({ plane: 'long_term', title: `themetest 同主题${n}：这条较长的测试记录代表原本需要逐条注入的标题，折叠后仍须能够打开对应原文`, body: `正文${n}`, readWhen: '' })
+  }
+  await backend.write({ plane: 'long_term', title: 'themetest 孤立一条', body: '正文', readWhen: '' })
+
+  const built = await buildSnapshot((plane) => backend.list(plane, { limit: 2000, full: true }), {
+    includeIndex: true,
+    access: { records: () => ({}) },
+    themes: async () => {
+      const list = await backend.list('long_term', { limit: 2000, full: false })
+      const rows = list.items.filter((x) => String(x.title).startsWith('themetest 同主题'))
+      return {
+        ok: true,
+        supportsCluster: true,
+        clusters: [{
+          id: 'theme-a1b2c3d4e5f6',
+          phrase: 'themetest 同主题',
+          members: rows.map((r) => ({ id: String(r.id), plane: 'long_term' })),
+        }],
+        unclustered: [],
+        stats: {},
+      }
+    },
+  })
+
+  assert.match(built.text, /句云（长期事实与事件）\*\*：themetest 同主题#1/, '应出现带编号的折叠标签')
+  assert.match(built.text, /\["theme-open","[a-f0-9]{12}","编号"\]/)
+  assert.deepEqual(built.themeRefs.ids, ['theme-a1b2c3d4e5f6'])
+  assert.match(built.text, /themetest 孤立一条/, '未分组条目必须仍逐条列出')
+  assert.ok(!/themetest 同主题甲/.test(built.text), '被折进去的条目不该再逐条出现')
+  assert.equal(built.stats.folded, 3, `折叠数应为 3，实际 ${built.stats.folded}`)
+})
+
+test('快照：主题算不出来时明确报出原因，标题全部保留', async () => {
+  const backend = createBackend({ root: TEST_ROOT })
+  const built = await buildSnapshot((plane) => backend.list(plane, { limit: 2000, full: true }), {
+    includeIndex: true,
+    access: { records: () => ({}) },
+    themes: async () => ({ ok: false, unavailable: true, reason: '没有命令 theme-members' }),
+  })
+  assert.match(built.text, /主题簇不可用：没有命令 theme-members/, '失败原因必须可见')
+  assert.match(built.text, /标题已全部逐条列出/, '必须说明标题没丢')
+  assert.match(built.text, /端到端测试用长期记录/, '标题照常逐条出现在索引里')
+  // rules 不受主题影响：它本来就不折叠。
+  assert.match(built.text, /端到端测试用硬规则/)
+})
+
+test('快照：同一份库两次构建产出完全相同的文本', async () => {
+  const backend = createBackend({ root: TEST_ROOT })
+  const make = () => buildSnapshot((plane) => backend.list(plane, { limit: 2000, full: true }), {
+    includeIndex: true,
+    access: { records: () => ({}) },
+    themes: async () => {
+      const list = await backend.list('long_term', { limit: 2000, full: false })
+      const rows = list.items.filter((x) => String(x.title).startsWith('themetest 同主题'))
+      return {
+        ok: true,
+        clusters: [{
+          id: 'theme-a1b2c3d4e5f6',
+          phrase: 'themetest 同主题',
+          members: rows.map((r) => ({ id: String(r.id), plane: 'long_term' })),
+        }],
+        unclustered: [],
+        stats: {},
+      }
+    },
+  })
+  const a = await make()
+  const b = await make()
+  assert.equal(a.text, b.text, '同一份库两次构建必须产出完全相同的文本')
+  assert.equal(a.stats.folded, b.stats.folded)
 })
