@@ -172,6 +172,42 @@ test('工具：全部注册上了，且带参数 schema', async () => {
   h.th.dispose()
 })
 
+test('工具：参数 schema 只用网关认识的关键字（uniqueItems 曾让整轮请求 400）', async () => {
+  // 真实故障：1.16.0 给数组加了 uniqueItems，自定义网关回
+  // "Unimplemented keys: [\"uniqueItems\"]"，整轮请求被拒、重试三次也全失败。
+  // schema 是发给模型的 strict schema，超出白名单的关键字会让整轮对话不可用，
+  // 所以这里锁死白名单；重复与空值由代码校验兜底，不靠 schema 表达。
+  const ALLOWED = new Set(['type', 'description', 'items', 'properties', 'required',
+    'enum', 'minimum', 'maximum', 'minItems', 'maxItems', 'additionalProperties'])
+  const seen = new Set()
+  const walk = (node) => {
+    if (Array.isArray(node)) { for (const v of node) walk(v); return }
+    if (!node || typeof node !== 'object') return
+    for (const [key, value] of Object.entries(node)) {
+      if (['properties', 'patternProperties', '$defs', 'definitions'].includes(key)) {
+        for (const [name, sub] of Object.entries(value)) {
+          seen.add('properties:' + name)
+          walk(sub)
+        }
+        continue
+      }
+      if (['enum', 'const', 'required', 'default', 'examples', 'description'].includes(key)) continue
+      seen.add(key)
+      walk(value)
+    }
+  }
+  const h = await host()
+  for (const [name, def] of h.tools) {
+    walk(def.parameters || {})
+    if (def.output && def.output.schema) walk(def.output.schema)
+    assert.ok(def.parameters, `${name} 必须有参数 schema`)
+    assert.equal(def.parameters.type, 'object', `${name} 顶层必须是 object`)
+  }
+  const bad = [...seen].filter((key) => !key.startsWith('properties:') && !ALLOWED.has(key))
+  assert.deepEqual(bad, [], `这些关键字网关不认，会让整轮请求 400：${bad.join(', ')}`)
+  h.th.dispose()
+})
+
 test('工具：aurorix_recall 真的查库并带回记录 ID', async () => {
   const h = await host()
   const out = await call(h.tools.get('aurorix_recall'), { query: '记忆', limit: 3 })

@@ -27,4 +27,4 @@ DSH Go 原生界面和 Harness Web 共用同一个本地记忆库。**不再因�
 
 - 常驻 `soul`、`profile`、`explicit` 按字节预算载入；`rules`、`long_term`、`episodic` 默认只给计数和版本，具体内容按需读。在支持历史上下文的宿主，首次提供基线，之后只传变化，丢失基线时重建。已有对话里的历史文本不会因清库消失。
 - `includeIndex: true` 可恢复按需层的标题和主题索引。`injectManual` 为简短手册；`injectSnapshot` 控制快照。`maxContextBytes` 默认 96000；`residentLimit: 0` 只按总预算限制。`toolEnabled` 和 `commandEnabled` 分别控制工具和命令注册。
-- 安装 `dsh-aurorix-agentbook@1.16.0`，Node.js ≥22.19。包内包含 [abook v1.9.7](https://github.com/Sharl210/abook/releases/tag/v1.9.7) 的 15 平台资产。不执行安装脚本，首次使用从包内复制匹配的后端，不写系统 PATH。默认库为 `~/AgentsBook`，可由宿主配置 `root`。原生功能依赖 DSH Go 桥；网页功能依赖宿主客户端槽位和同源服务。
+- 安装 `dsh-aurorix-agentbook@1.16.1`，Node.js ≥22.19。包内包含 [abook v1.9.7](https://github.com/Sharl210/abook/releases/tag/v1.9.7) 的 15 平台资产。不执行安装脚本，首次使用从包内复制匹配的后端，不写系统 PATH。默认库为 `~/AgentsBook`，可由宿主配置 `root`。原生功能依赖 DSH Go 桥；网页功能依赖宿主客户端槽位和同源服务。
