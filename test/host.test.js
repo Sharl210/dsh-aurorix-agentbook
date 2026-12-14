@@ -437,6 +437,44 @@ test('工具：aurorix_abook 超大输出拒收而不是截断', async () => {
   h.th.dispose()
 })
 
+test('工具：非 memory read 命令带默认分段参数必须照常成功', async () => {
+  const h = await host()
+  const runCmd = h.tools.get('aurorix_abook')
+  // 2026-12-14 现场故障形态：模型照 schema 默认值把 content_offset/content_limit
+  // 一起带上，describe、capability、state 直接被判"正文分段仅适用于 memory read"，
+  // 于是换个写法重试，陷入失败循环。这些命令必须照常成功。
+  const defaults = { content_offset: 0, content_limit: 8192, view: 'compact' }
+  for (const argv of [['describe', 'vault'], ['capability'], ['state'], ['commands'], ['memory', 'list']]) {
+    const out = await call(runCmd, { argv, ...defaults })
+    assert.equal(out.code, 0, `${argv.join(' ')} 带默认分段参数应成功，实际 ${out.code}：${out.text.slice(0, 160)}`)
+    assert.doesNotMatch(out.text, /正文分段仅适用于/, `${argv.join(' ')} 不该再报分段错误`)
+  }
+  // 非 memory read 命令连越界值也一并忽略：这些参数对它没有意义，
+  // 拿它报错只会换来又一轮重试。
+  const ignored = await call(runCmd, { argv: ['describe', 'vault'], content_limit: 0 })
+  assert.equal(ignored.code, 0, `非分段命令不该因 content_limit 失败：${ignored.text.slice(0, 160)}`)
+  h.th.dispose()
+})
+
+test('工具：偏移越过正文末尾返回空段而不是参数错误', async () => {
+  const h = await host()
+  const backend = createBackend({ root: TEST_ROOT })
+  const rec = await backend.write({ plane: 'long_term', title: '越界偏移测试记录', body: '短正文' })
+  assert.equal(rec.ok, true, `造记录失败：${rec.reason}`)
+  const runCmd = h.tools.get('aurorix_abook')
+  const out = await call(runCmd, {
+    argv: ['memory', 'read', '--id', rec.record.id, '--json'],
+    content_offset: 999,
+  })
+  assert.equal(out.code, 0, `越界偏移不该报错：${out.text.slice(0, 160)}`)
+  const page = JSON.parse(out.text)
+  assert.equal(page.content, '')
+  assert.equal(page.content_total, 3)
+  assert.equal(page.next_content_offset, null)
+  assert.ok((await backend.remove(rec.record.id, rec.record.revision)).ok)
+  h.th.dispose()
+})
+
 test('工具：aurorix_spec 列目录与取全文', async () => {
   const h = await host()
   const tool = h.tools.get('aurorix_spec')
