@@ -1,6 +1,6 @@
 {
   "name": "dsh-aurorix-agentbook",
-  "version": "1.16.2",
+  "version": "1.17.0",
   "description": "Aurorix 记忆库：明确要求才保存，按需召回，分批预演维护，DSH Go 与 Harness Web 双端浏览和编辑。",
   "type": "module",
   "main": "lib/index.js",
@@ -58,8 +58,8 @@
         {
           "id": "mem-forget",
           "label": {
-            "zh": "取消记忆",
-            "en": "Forget"
+            "zh": "永久删除记忆",
+            "en": "Erase memory"
           },
           "icon": "bookmark"
         }

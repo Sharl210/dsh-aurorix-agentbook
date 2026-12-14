@@ -36,6 +36,8 @@ for (const [action, inputs] of Object.entries(positive)) {
 }
 
 const negative = [
+  '我授权了照样删不了', '什么软删除，我不要软删除删就删了还软删除', '软删这条记忆', '请把这条记忆软删除',
+  '确认软删除这条记忆', '确认删除', '我授权你删除这条记忆吗', '我已授权你删除这条记忆，先别动',
   null, {}, 42, '', '  ', '我喜欢蓝色', '以后请用简体中文回复', '这是我的偏好', '好', '可以', '继续',
   '我希望以后只有我说记住才记', '只有在我说记住时才写入记忆库', '以后我说记住才可以记',
   '我没有说让你记住', '不要记住我叫小西', '先别写入记忆库', '不允许自动保存', '别修改这条记忆',
@@ -124,6 +126,16 @@ test('scope comes from the live object, never model-provided or replacement text
   const invalid = { lowerOnly: true, single: true, planes: [] }
   for (const [text, action, scope] of [
     ['清空下三层的记忆', 'delete', lower], ['清空记忆库下三层', 'delete', lower],
+    ['我授权你清空记忆库下三层', 'delete', lower], ['删除记忆库下三层', 'delete', lower],
+    ['把记忆库下三层全删了', 'delete', lower], ['删除记忆库下三层所有记忆', 'delete', lower],
+    ['我授权你删除这条记忆', 'delete', one], ['我已授权你永久删除这条记忆', 'delete', one],
+    ['我确认删除这条记忆', 'delete', one], ['我要删除这条记忆', 'delete', one],
+    ['把刚才那条记忆删了', 'delete', one], ['把上面的那条记忆彻底删掉', 'delete', one],
+    ['删除记忆 ID: M-123-abcdef', 'delete', { ...one, recordId: 'M-123-abcdef' }],
+    ['删除记忆 ID123', 'delete', { ...one, recordId: 'ID123' }],
+    ['把这两条记忆都删了', 'delete', { lowerOnly: false, single: false, count: 2, idsOnly: true }],
+    ['清空记忆库 rules', 'delete', { lowerOnly: true, single: false, planes: ['rules'] }],
+    ['删除所有关于蓝色的记忆', 'delete', { single: false, lowerOnly: false, idsOnly: true }],
     ['请把下三层的记忆清空', 'delete', lower], ['整理下三层记忆', 'maintain', lower],
     ['清空记忆库上三层', 'delete', { lowerOnly: false, single: false, planes: ['soul', 'profile', 'explicit'] }],
     ['把这条记忆移到长期记忆', 'maintain', { ...one, moveTo: 'long_term' }],
@@ -144,9 +156,10 @@ test('scope comes from the live object, never model-provided or replacement text
     assert.equal(claimSave(exec, intent), false)
     assert.equal(claimSingle(exec, classifyIntent(text)), false)
     const preview = await resolveIntent(exec)
-    assert.equal(claimSingle(exec, intent), scope.single)
+    const once = scope.single || !!scope.count
+    assert.equal(claimSingle(exec, intent), once)
     assert.equal(claimSingle(exec, preview), false)
-    assert.deepEqual(await resolveIntent(exec), scope.single ? denied : expected(action))
+    assert.deepEqual(await resolveIntent(exec), once ? denied : expected(action))
   }
   for (const text of ['下三层', '清空下三层', '把这条记忆移到文档', '把文档移到长期记忆',
     '清空下三层记忆的按钮位置在哪', '请不要清空下三层的记忆', '如果把这条记忆移到长期记忆',

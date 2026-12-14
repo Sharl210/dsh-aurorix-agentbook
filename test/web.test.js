@@ -600,7 +600,7 @@ test('Web 页面脚本 + HTTP + 临时 abook：六个平面各自进入、编辑
     await el('results').rows[0].onclick()
     el('ddelete').onclick()
     await el('dremove').onclick()
-    assert.deepEqual(calls.filter(x => x.path === '/api/delete').at(-1).body, { id, revision: saved.revision })
+    assert.deepEqual(calls.filter(x => x.path === '/api/delete').at(-1).body, { id, plane, revision: saved.revision })
     assert.equal(el('detail').hidden, true)
     assert.match(el('results').innerHTML, /No memories here yet/)
     await api('detail', { kind: 'memory', id }, 404)
@@ -899,7 +899,9 @@ test('HTTP 与真实 abook：记忆详情确认、取消、版本冲突与删除
   assert.equal(el('ddelete').disabled, false)
   const { detail } = await api('detail', { kind: 'memory', id: record.id })
   el('ddelete').onclick()
-  assert.match(el('dconfirmtext').textContent, /Delete this memory/)
+  assert.match(el('dconfirmtext').textContent, /Permanently delete this memory/)
+  assert.match(el('dconfirmtext').textContent, /attachments stored in the library/)
+  assert.match(el('dconfirmtext').textContent, /cannot be undone/)
   assert.equal(el('dconfirm').classList.contains('hidden'), false)
   el('dkeep').onclick()
   await el('dremove').onclick()
@@ -910,12 +912,13 @@ test('HTTP 与真实 abook：记忆详情确认、取消、版本冲突与删除
   await el('dremove').onclick()
   assert.equal(el('detail').classList.contains('on'), true)
   assert.match(el('derr').textContent, /changed|conflict|冲突/i)
-  assert.deepEqual(calls.find(({ path }) => path === '/api/delete').body, { id: record.id, revision: detail.revision })
+  assert.deepEqual(calls.find(({ path }) => path === '/api/delete').body, { id: record.id, plane: detail.plane, revision: detail.revision })
   assert.equal((await api('detail', { kind: 'memory', id: record.id })).detail.body, 'changed')
   el('back').onclick()
   await el('results').rows[0].onclick()
   el('q').value = 'unsubmitted text'
   el('ddelete').onclick()
+  assert.match(el('dconfirmtext').textContent, /Permanently delete this memory/)
   const deleting = el('dremove').onclick()
   assert.equal(el('dremove').disabled, true)
   await el('dremove').onclick()
@@ -927,6 +930,9 @@ test('HTTP 与真实 abook：记忆详情确认、取消、版本冲突与删除
   assert.match(el('results').innerHTML, /No matching memories/)
   assert.deepEqual(calls.at(-1), { path: '/api/search', body: { query: 'memorydeletefixturetarget' } })
   await api('detail', { kind: 'memory', id: record.id }, 404)
+  assert.equal((await backend.read(record.id)).code, 'not_found', '网页端删除同样是永久的，真实后端读不回来')
+  assert.ok(!(await backend.search(record.title, 5)).items.some((item) => item.id === record.id), '删除后搜索不到原记录')
+  assert.deepEqual((await backend.raw(['memory', 'restore', '--id', record.id, '--expect-revision', '3', '--json'])).ok, false, '永久删除不提供恢复')
   assert.equal((await api('detail', { kind: 'memory', id: other.id })).detail.body, 'isolated neighbor')
 })
 
@@ -976,6 +982,21 @@ test('HTTP 与真实 abook：保险箱详情传递不透明版本，冲突不删
   await api('detail', { kind: 'vault', id: ident }, 404)
   assert.deepEqual((await api('vault-list', {})).items.map((row) => row.ident).sort(), remaining)
   assert.equal((await api('detail', { kind: 'vault', id: other })).detail.body, 'synthetic-neighbor')
+})
+
+test('旧短标识不会被误读成选项；网页核对平面后才删除', async (t) => {
+  const backend = await temporaryBackend(t)
+  const { api } = await startHttp(t, backend)
+  const id = '-ABC_DEF1234', plane = 'rules'
+  await writeFile(join(backend.root, 'planes', plane, 'records', 'legacy.md'),
+    `[CANONICAL_MEMORY]\nID=${id}\nTITLE=Legacy\n[/CANONICAL_MEMORY]\n[MEMORY_BODY]\nTest\n[/MEMORY_BODY]\n`, { flag: 'wx' })
+  assert.equal((await api('list', { plane })).items[0].id, id)
+  const { detail } = await api('detail', { kind: 'memory', id })
+  const { revision } = detail
+  assert.equal((await api('delete', { id, revision, plane: 'explicit' }, 409)).code, 'conflict')
+  assert.equal((await backend.read(id)).record.plane, plane)
+  assert.ok((await api('delete', { id, revision, plane })).ok)
+  assert.equal((await backend.read(id)).code, 'not_found')
 })
 
 test('Web 详情拒绝选项式与穿越式的记录标识，不把参数透给 abook', async () => {

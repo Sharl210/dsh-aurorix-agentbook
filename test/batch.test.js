@@ -61,7 +61,7 @@ test('动作和范围严格：没有全库默认值、命令透传、明文保�
     assert.equal(batchAction({ action }), action)
     assert.equal(batchAction({ action, apply: true }), action)
     await assert.rejects(runBatch(guarded, { action }))
-    await assert.rejects(runBatch(guarded, { action, apply: true, ids: ['M-1'] }))
+    if (action !== 'read') await assert.rejects(runBatch(guarded, { action, apply: true, ids: ['M-1'] }, 'batch-test'), /plan/)
   }
   for (const action of ['vault', 'delete-all', 'write', 'txn', 'purge', 'toString', '__proto__', undefined]) {
     assert.throws(() => batchAction({ action }))
@@ -73,10 +73,10 @@ test('动作和范围严格：没有全库默认值、命令透传、明文保�
   }
   for (const args of [
     { ids: [] }, { ids: ['one', 'one'] }, { ids: ['../two'] }, { ids: ['123'] }, { ids: ['x', null], limit: 1 },
-    { ids: ['--root=other'] }, { ids: ['a'.repeat(161)] }, { ids: ['id'], status: 'deleted' },
+    { ids: ['--root=other'] }, { ids: ['a'.repeat(161)] }, { action: 'read', ids: ['id'], status: 'missing' },
     { limit: 21 }, { limit: 0 }, { offset: -1 }, { offset: 1.5 }, { offset: '1' }, { apply: 'true' },
-    { argv: ['vault'] }, { root: home }, { plan: 'token' }, { hard: true }, { set: {} },
-    { action: 'read', apply: true, plan: 'token' }, { action: 'read', projection: 'raw' },
+    { action: 'delete', apply: true, plan: 'token' }, { action: 'read', projection: 'raw' },
+    { action: 'update', set: { title: '', content: '', read_when: '' } },
     { action: 'update', set: { revision: 1 } }, { action: 'update', set: { content: ' ' } },
     { action: 'update', set: { title: '坏\n标题' } }, { action: 'update', set: { content: '\0' } },
     { action: 'update', changes: [] }, { action: 'update', changes: [{ id: 'X', revision: 0, set: { title: 't' } }] },
@@ -137,15 +137,15 @@ test('真实逐条更新：预演零写，短令牌绑定动作、后端和会�
   args.changes[0].set.title = '篡改后的数据'
   const input = { action: 'update', apply: true, plan: preview.plan }
   await assert.rejects(batch({ ...input, action: 'delete' }, 's1'), /plan/)
-  await assert.rejects(batch({ ...input, ids: [b] }, 's1'))
-  await assert.rejects(batch({ ...input, set: { content: '替换' } }, 's1'))
   await assert.rejects(batch(input, 's2'), /plan/)
   await assert.rejects(runBatch(createBackend({ root, home: dsh }), input, 's1'), /plan/)
   assert.equal((await read(a)).revision, 1)
-  const applying = batch(input, 's1')
+  const applying = batch({ ...input, ids: [b], set: { content: '替换' } }, 's1')
   await assert.rejects(batch(input, 's1'), /plan/)
   const result = await applying
   assert.ok(result.ok && result.apply, JSON.stringify(result))
+  assert.deepEqual(result.ignored_fields, ['ids', 'set'])
+  assert.doesNotMatch(JSON.stringify(result), /替换/)
   assert.equal(result.changed, 2)
   const record = await read(a)
   assert.equal(record.title, '--root=not-a-flag')
@@ -182,7 +182,12 @@ test('真实按层批改：预演后并发修改产生冲突，其他项明确�
   await assert.rejects(apply(preview), /plan/)
 })
 
-test('真实跨层、软删、墓碑筛选与恢复：来源收缩后续页不跳项、不触碰别层', async () => {
+async function legacyTrash(id) {
+  const { revision } = await read(id)
+  assert.ok((await backend.raw(['memory', 'delete', `--id=${id}`, `--expect-revision=${revision}`, '--json'])).ok)
+}
+
+test('真实跨层、旧回收站筛选与恢复：来源收缩后续页不跳项、不触碰别层', async () => {
   const a = await seed('long_term', '虚构甲')
   const b = await seed('long_term', '虚构乙')
   const c = await seed('profile', '不在目标层')
@@ -198,8 +203,8 @@ test('真实跨层、软删、墓碑筛选与恢复：来源收缩后续页不�
   assert.equal(last.next_offset, null)
   assert.equal((await read(a)).plane, 'episodic')
   assert.equal((await read(b)).revision, 2)
-  const deleted = await apply(await batch({ action: 'delete', ids: [a, c, b] }))
-  assert.equal(deleted.changed, 3)
+  // 旧版写入的回收站条目仍可读，不能再用新版删除操作制作这种样本。
+  for (const id of [a, c, b]) await legacyTrash(id)
   assert.equal((await read(a)).status, 'deleted')
   assert.equal((await batch({ action: 'read', plane: 'episodic' })).total, 0)
   const trash = await batch({ action: 'read', plane: 'episodic', status: 'deleted', projection: 'content', limit: 1, offset: 1 })
@@ -229,9 +234,9 @@ test('过期计划拒写，注入后端回执丢失时报告未知且不重试�
   let writes = 0
   const failing = {
     root,
-    async raw(argv, options) {
-      const response = await backend.raw(argv, options)
-      if (argv[1] !== 'delete') return response
+    raw: backend.raw,
+    async deleteMemory(options) {
+      assert.equal((await backend.deleteMemory(options)).ok, true)
       writes++
       return { ok: false, code: 'timeout', stderr: '写后丢失回执' }
     },
@@ -243,8 +248,59 @@ test('过期计划拒写，注入后端回执丢失时报告未知且不重试�
   assert.equal(result.failed, 2)
   assert.deepEqual(result.items.map(row => row.result), ['unknown', 'not_attempted'])
   assert.equal(writes, 1)
-  assert.equal((await read(ids[0])).status, 'deleted')
+  assert.equal((await backend.read(ids[0])).code, 'not_found')
   assert.equal((await read(ids[1])).status, 'active')
+})
+
+test('截图读列表夹带其他动作参数：只报名称，不泄露值、不写、不影响后面的应用', async () => {
+  const id = await seed('rules', '只读样本')
+  const clean = { action: 'read', plane: 'rules', projection: 'ids', status: 'active' }
+  const before = await batch(clean)
+  const set = Object.freeze({ content: '', read_when: '', title: '' })
+  const args = Object.freeze({ ...clean, set, to_plane: 'rules' })
+  assert.deepEqual(await batch(args), { ...before, ignored_fields: ['set', 'to_plane'] })
+  const proposed = await batch({ action: 'delete', ids: [id] })
+  const noise = { apply: true, plan: proposed.plan, changes: [{ id, revision: 0 }], ids: [], argv: ['vault'], root: home, hard: true, other: '不回显' }
+  const result = await batch({ ...args, ...noise })
+  assert.deepEqual(result, { ...before, ignored_fields: ['set', 'to_plane', ...Object.keys(noise).filter(k => k !== 'ids'), 'ids'] })
+  assert.equal((await read(id)).status, 'active')
+  assert.equal((await apply(proposed)).changed, 1)
+  await assert.rejects(batch({ action: 'read', ...noise }), /请选择/)
+  await assert.rejects(batch({ action: 'delete', hard: true, argv: ['vault'], root: home }), /不能默认/)
+})
+
+test('预演只用当前动作的参数，应用只用原计划；单条与逐条的无关字段都容忍', async () => {
+  const id = await seed('rules', '预演测试', '保留正文', '保留条件')
+  const other = await seed('rules', '不改这条')
+  const removed = await seed('rules', '只删除这条')
+  const legacy = await seed('rules', '旧版可恢复')
+  await legacyTrash(legacy)
+  const unused = '不会回显此值'
+  const junk = { status: 'deleted', projection: 'content', plan: unused, extra: unused }
+  const blank = { title: '', read_when: '', content: '' }
+  for (const [args, names] of [
+    [{ action: 'update', ids: [id], set: { ...blank, title: '换标题', missing: unused }, changes: [] }, ['changes', 'set.content', 'set.read_when', 'set.missing']],
+    [{ action: 'update', ids: [], set: blank, changes: [{ id, revision: 2, ignored: unused, set: { title: '单独标题', extra: unused } }] }, ['ids', 'set', 'changes[].ignored', 'changes[].set.extra']],
+    [{ action: 'move', ids: [id], to_plane: 'long_term', set: blank, changes: [] }, ['set', 'changes']],
+    [{ action: 'delete', ids: [removed], hard: true, set: blank, to_plane: 'rules' }, ['hard', 'set', 'to_plane']],
+    [{ action: 'restore', ids: [legacy], set: blank, to_plane: 'rules' }, ['set', 'to_plane']],
+  ]) {
+    const p = await batch({ ...args, ...junk })
+    assert.ok(p.ok && p.plan && !p.changed, JSON.stringify(p))
+    for (const key of [...Object.keys(junk), ...names]) assert.ok(p.ignored_fields.includes(key), key)
+    const result = await batch({ action: p.action, apply: true, plan: p.plan, ids: [other], plane: 'profile', to_plane: 'explicit', limit: 0, changes: [{ id: other }], set: { content: unused } })
+    assert.deepEqual(result.ignored_fields, ['ids', 'plane', 'to_plane', 'limit', 'changes', 'set'])
+    assert.equal(JSON.stringify([p, result]).includes(unused), false)
+    assert.equal(result.changed, 1)
+    assert.equal(result.items[0].id, args.ids[0] ?? id)
+    if (p.action === 'delete') assert.equal((await backend.read(removed)).code, 'not_found')
+    if (p.action === 'restore') assert.equal((await read(legacy)).status, 'active')
+  }
+  const final = await read(id)
+  assert.deepEqual([final.title, final.content, final.read_when, final.plane, final.status], ['单独标题', '保留正文', '保留条件', 'long_term', 'active'])
+  assert.equal((await read(other)).revision, 1)
+  assert.equal((await apply(await batch({ action: 'update', ids: [id], set: { read_when: '' } }))).changed, 1)
+  assert.equal((await read(id)).read_when, '')
 })
 
 test('兼容物理和逻辑两种已删列表契约：原层旧数据 + 另一层墓碑 + 跨页重复', async () => {

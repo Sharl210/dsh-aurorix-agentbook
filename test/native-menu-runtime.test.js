@@ -31,7 +31,9 @@ async function startBridge(t) {
   const abook = await backend.ensure()
   const launcher = join(dir, 'fixture-abook')
   const quoted = `'${abook.replaceAll("'", "'\\''")}'`
-  await writeFile(launcher, `#!/bin/sh\nif [ "$1" = memory ] && [ -f "$0.slow-$2" ]; then\n  tries=0\n  while [ ! -f "$0.continue-$2" ]; do\n    [ "$tries" -lt 160 ] || exit 70\n    tries=$((tries+1))\n    sleep 0.05\n  done\nfi\nexec ${quoted} "$@"\n`, { mode: 0o700 })
+  // 永久删除不再走 memory delete 子进程：持锁后先 memory read 校验，再 attach list
+  // 取附件清单。慢删除桩因此挂在 attach list 上（$1=attach），仍能卡住真实删除。
+  await writeFile(launcher, `#!/bin/sh\nif [ "$1" = memory ] && [ -f "$0.slow-$2" ]; then\n  tries=0\n  while [ ! -f "$0.continue-$2" ]; do\n    [ "$tries" -lt 160 ] || exit 70\n    tries=$((tries+1))\n    sleep 0.05\n  done\nfi\nif [ "$1" = attach ] && [ -f "$0.slow-delete" ]; then\n  tries=0\n  while [ ! -f "$0.continue-delete" ]; do\n    [ "$tries" -lt 160 ] || exit 70\n    tries=$((tries+1))\n    sleep 0.05\n  done\nfi\nexec ${quoted} "$@"\n`, { mode: 0o700 })
   const fixtureBase = new URL('../', import.meta.url)
   const entry = { options: { name: fixtureMain.href }, parent: { tree: { ctx: { baseUrl: fixtureBase.href } } }, fiber: { uid: 7 } }
   const warnings = []
@@ -123,7 +125,7 @@ test('Unmodified DSH Go bridge: two static memory actions, exact save and forget
   assert.equal(panel.hits[0]?.action.args.id, fresh.record.id)
   assert.equal(panel.searchLoose, false)
 
-  const labels = [['mem-remember', '加入记忆'], ['mem-forget', '取消记忆']]
+  const labels = [['mem-remember', '加入记忆'], ['mem-forget', '永久删除记忆']]
   assert.deepEqual(await menu(), labels)
   assert.equal(await invoke('mem-forget'), '这条回复还没存进记忆')
   assert.match(await invoke('mem-remember'), /已写入/)
@@ -146,9 +148,9 @@ test('Unmodified DSH Go bridge: two static memory actions, exact save and forget
     await waitForStrip(sub, (text) => typeof text === 'string')
   }
   assert.equal(await invoke('mem-forget'), undefined, 'connected strip must not duplicate the result as a toast')
-  await waitForStrip('strip-current', (text) => text === '已取消记忆')
-  assert.equal((await backend.read(record.id)).record.status, 'deleted', 'editing read timing and reloading must not detach the saved reply')
-  assert.notEqual(stripTexts.get('strip-other'), '已取消记忆')
+  await waitForStrip('strip-current', (text) => text === '已删除记忆')
+  assert.equal((await backend.read(record.id)).code, 'not_found', 'editing read timing and reloading must not detach the saved reply')
+  assert.notEqual(stripTexts.get('strip-other'), '已删除记忆')
   assert.equal(await invoke('mem-forget'), undefined)
   await waitForStrip('strip-current', (text) => text === '这条回复还没存进记忆')
   assert.equal(await invoke('mem-remember'), undefined)
@@ -157,13 +159,13 @@ test('Unmodified DSH Go bridge: two static memory actions, exact save and forget
   assert.equal(resaved.items.length, 1)
   assert.notEqual(resaved.items[0].id, record.id)
 
-  // Delay only the real delete subprocess past the direct response budget.
+  // Delay the real permanent delete (its attach list step) past the direct response budget.
   await writeFile(`${launcher}.slow-delete`, '', { flag: 'wx' })
   assert.equal(await invoke('mem-forget'), undefined, 'a slow delete must not claim success or open a progress snackbar')
   assert.equal((await backend.read(resaved.items[0].id)).record.status, 'active')
   await writeFile(`${launcher}.continue-delete`, '', { flag: 'wx' })
-  await waitForStrip('strip-current', (text) => text === '已取消记忆')
-  assert.equal((await backend.read(resaved.items[0].id)).record.status, 'deleted')
+  await waitForStrip('strip-current', (text) => text === '已删除记忆')
+  assert.equal((await backend.read(resaved.items[0].id)).code, 'not_found', '永久删除后真实后端查不到，也不能恢复')
 
   // A slow write still acknowledges the tap immediately and keeps the result
   // for the next strip subscription, even without a deferred-result stream.
@@ -264,9 +266,11 @@ test('Unmodified DSH Go bridge: plus tool → layer → page → view/edit/save/
   const again = await page('reopened', (result) => !!button(result, 'detail-delete'))
   refresh(await tap(button(again, 'detail-delete')))
   const confirm = await page('confirm', ({ view }) => JSON.stringify(view).includes('detail-delete-confirm'))
+  assert.match(JSON.stringify(confirm.view), /永久删除这条记忆/, '原生详情确认必须说永久删除')
+  assert.match(JSON.stringify(confirm.view), /库内附件也会一并删除/, '原生详情确认必须提到库内附件')
   assert.equal((await backend.read(id)).record.status, 'active')
   refresh(await tap(confirm.view.children.flatMap((node) => node.items ?? []).find((item) => item.action?.args?.confirmed)))
-  assert.equal((await backend.read(id)).record.status, 'deleted')
+  assert.equal((await backend.read(id)).code, 'not_found', '面板删除是永久的，真实后端查不到')
   const remaining = await page('after delete', ({ data }) => data?.layerRows?.length === 8 && data.layerPages.length === 0)
   assert.equal(remaining.data.layer, 'profile')
   refresh(await tap(button(remaining, 'layer-back')))

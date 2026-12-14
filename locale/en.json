@@ -1,1 +1,1 @@
-{"meta":{"title":"Memory","description":"Open from the composer + menu to browse, search and edit. Saves need an explicit request; bulk changes use previews. Deleted memories can be restored, deleted credentials cannot."}}
+{"meta":{"title":"Memory","description":"Open from the composer + menu to browse, search and edit. Saves need an explicit request; bulk changes use previews. Deleting a memory also removes its attachments from the library. Deleting memories and credentials is permanent."}}

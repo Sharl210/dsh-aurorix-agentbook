@@ -19,7 +19,11 @@ test('八章按需手册共享能力地图与整理正文，保留本人明确�
   assert.match(GUIDE.preload, /默认最多 4 条短摘要/)
   assert.match(GUIDE.maintenance, /整理不授权新增、删除或恢复/)
   assert.match(GUIDE.maintenance, /非原子.*部分成功.*不自动回滚/)
+  assert.match(GUIDE.maintenance, /单页|本页/)
+  assert.match(GUIDE.maintenance, /ignored_fields.*不需要因此重试/)
+  assert.match(GUIDE.maintenance, /确认删除.*原页/)
   for (const chapter of [GUIDE.maintenance, GUIDE.capability, GUIDE.cli]) {
+    assert.match(chapter, /永久删除.*(?:不能|无法)恢复/)
     assert.match(chapter, /--id.*保留.*--into.*被并/)
     assert.match(chapter, /不透传/)
   }

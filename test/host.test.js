@@ -667,18 +667,91 @@ test('批量：读不写、整理不能删，预演与执行均重验用户意�
   const old = await run({ action: 'delete', ids }, '删除这条记忆')
   assert.ok(old.plan)
   assert.equal((await run({ action: 'delete', apply: true, plan: old.plan }, '删除这条记忆', 'test', 'other-human')).ok, false)
-  for (const [action, text, status] of [['delete','删除这条记忆','deleted'],['restore','恢复这条记忆','active']]) {
-    const preview = await run({ action, ids }, text)
+  const legacy = (await SEED.write({ plane: 'long_term', title: stamp(), body: '旧版本样本' })).record
+  assert.ok((await SEED.raw(['memory', 'delete', `--id=${legacy.id}`, '--expect-revision=1', '--json'])).ok)
+  for (const [action, text, targets] of [['delete','删除这条记忆',ids],['restore','恢复这条记忆',[legacy.id]]]) {
+    const preview = await run({ action, ids: targets }, text)
     assert.ok(preview.plan, JSON.stringify(preview))
-    assert.notEqual((await SEED.read(ids[0])).record.status, status)
+    assert.equal((await SEED.read(targets[0])).record.status, action === 'delete' ? 'active' : 'deleted')
     const apply = { action, plan: preview.plan, apply: true }
     assert.equal((await run(apply)).ok, false)
     assert.equal((await run(apply, text, 'other')).ok, false)
     assert.equal((await run(apply, text)).changed, 1)
-    assert.equal((await SEED.read(ids[0])).record.status, status)
+    const after = await SEED.read(targets[0])
+    if (action === 'delete') assert.equal(after.code, 'not_found')
+    else assert.equal(after.record.status, 'active')
     assert.equal((await run(apply, text)).ok, false)
   }
   h.th.dispose()
+})
+
+test('确认只用相邻的原删除页，不能换对象、刷新旧版本或跳过撤销', async t => {
+  const h = await host()
+  t.after(() => h.th.dispose())
+  const tool = h.tools.get('aurorix_batch')
+  const next = () => {
+    const log = [], id = stamp()
+    const session = { id, header: { id }, get seq() { return log.length }, readEvents: async (a, b) => log.slice(a, b) }
+    return async (text, args, end = 'completed') => {
+      const exec = execution(tool.name, text, id)
+      const events = await exec.agent.session.readEvents(0, 4)
+      if (text && log.length) log.push({ type: 'turn/end', data: { reason: { kind: end } } })
+      log.push(...(text ? events : events.slice(-1)))
+      exec.agent.session = session
+      return JSON.parse((await tool.execute(args, exec)).text)
+    }
+  }
+  const make = async () => (await SEED.write({ plane: 'long_term', title: stamp(), body: '相邻消息确认测试' })).record.id
+  const a = await make(), b = await make()
+  const preview = (...ids) => ({ action: 'delete', ids })
+  const apply = p => ({ action: 'delete', plan: p.plan, apply: true })
+  const run = next()
+  const p = await run('删除这条记忆', preview(a))
+  assert.ok(p.plan)
+  assert.equal((await run('我授权你删除这条记忆', preview(b))).ok, false)
+  assert.equal((await run(null, { ...apply(p), plan: 'not-that-page' })).ok, false)
+  assert.ok((await SEED.update({ id: a, revision: 1, body: '在确认之前变更' })).ok)
+  const again = await run(null, preview(a))
+  assert.equal(again.plan, p.plan)
+  assert.equal(again.items[0].revision, 1)
+  assert.equal((await run(null, apply(p))).items[0].result, 'conflict')
+  assert.equal((await run(null, apply(p))).ok, false)
+  for (const word of ['好', '可以', '继续', '确认', '我授权', '同意', '只看一下', '确认软删除', '先别删', '确认删除？']) {
+    const turn = next()
+    const first = await turn('删除这条记忆', preview(a))
+    assert.ok(first.plan)
+    assert.equal((await turn(word, apply(first))).ok, false, word)
+    assert.equal((await turn('确认删除', apply(first))).ok, false, word)
+  }
+  const interrupted = next()
+  const before = await interrupted('删除这条记忆', preview(a))
+  assert.equal((await interrupted('确认删除', apply(before), 'cancelled')).ok, false)
+  const withdrawn = next()
+  const original = await withdrawn('删除这条记忆', preview(a))
+  assert.equal((await withdrawn('取消', apply(original))).ok, false)
+  assert.equal((await withdrawn('确认删除这条记忆', preview(b))).ok, false)
+  const expiring = next()
+  const old = await expiring('删除这条记忆', preview(a))
+  const clock = t.mock.method(Date, 'now', () => Date.parse(old.expires_at))
+  assert.equal((await expiring('确认删除这条记忆', preview(b))).ok, false)
+  clock.mock.restore()
+  const multi = next()
+  assert.ok((await multi('删除这条记忆', preview(a))).plan)
+  const last = await multi(null, preview(b))
+  assert.ok(last.plan)
+  assert.equal((await multi('确认删除', apply(last))).ok, false)
+  const scoped = next()
+  assert.equal((await scoped(`删除记忆 ${a}`, preview(b))).ok, false)
+  assert.equal((await scoped('删除这两条记忆', preview(a))).ok, false)
+  assert.equal((await scoped('把这两条记忆都删了', preview(a))).ok, false)
+  assert.equal((await scoped('清空记忆库 rules', preview(a))).ok, false)
+  assert.equal((await scoped('删除所有关于蓝色的记忆', { action: 'delete', plane: 'long_term' })).ok, false)
+  assert.equal((await SEED.read(a)).record.content, '在确认之前变更')
+  assert.equal((await SEED.read(b)).record.status, 'active')
+  const ready = await scoped('我授权删除这两条记忆', preview(a, b))
+  assert.ok(ready.plan, JSON.stringify(ready))
+  assert.equal((await scoped('确认永久删除', apply(ready))).changed, 2)
+  for (const id of [a, b]) assert.equal((await SEED.read(id)).code, 'not_found')
 })
 
 test('工具：aurorix_attach 拒绝非白名单动作与选项式的记录名', async () => {

@@ -241,6 +241,13 @@ test('原生详情确认删除：取消、过期确认、记忆和凭据分别�
     const { effects } = await act(h, 'detail-delete')
     assert.ok(effects.some((e) => e.type === 'refresh'))
     const { view } = await h.view('memory-home', { sessionId: 's1' }, { locale: 'zh-CN' })
+    const prompt = view.children.find((node) => node.type === 'callout')?.text ?? ''
+    assert.match(prompt, /永久删除/)
+    if (prompt.includes('凭据')) assert.match(prompt, /无法撤销/)
+    else {
+      assert.match(prompt, /记忆.*附件/, '原生详情必须说明库内附件一并删除')
+      assert.match(prompt, /无法恢复/, '原生详情必须说明不可恢复')
+    }
     const buttons = view.children.flatMap((x) => x.items ?? []).filter((x) => x.action?.id === 'detail-delete-confirm')
     assert.equal(buttons.length, 2)
     return buttons.find((x) => x.action.args.confirmed).action.args
@@ -254,7 +261,8 @@ test('原生详情确认删除：取消、过期确认、记忆和凭据分别�
     const second = await confirm()
     const deleted = await act(h, 'detail-delete-confirm', second)
     assert.ok(deleted.effects.some((e) => e.type === 'toast' && e.text === '已删除'))
-    assert.equal((await backend.read(record.id)).record.status, 'deleted')
+    assert.equal((await backend.read(record.id)).ok, false, '永久删除后必须读不回来，不能留可恢复的墓碑')
+    assert.equal((await backend.read(record.id)).code, 'not_found')
     assert.ok((await act(h, 'open-hit', { id: record.id })).effects.some((e) => e.type === 'toast'))
 
     assert.equal((await backend.vaultPut({ ident: name, purpose: 'fixture', body: 'synthetic' })).ok, true)
@@ -289,7 +297,7 @@ test('原生入口不重开由另一个入口删除的详情，并刷新已搜�
     // 模拟 Web 详情的后端调用：独立入口写同一个库，不碰原生面板状态。
     const removed = await backend.deleteMemory({ id, revision })
     assert.equal(removed.ok, true, removed.reason)
-    assert.equal((await backend.read(id)).record.status, 'deleted')
+    assert.equal((await backend.read(id)).code, 'not_found', '另一个入口永久删除后，本入口读不到该记录')
     const reopened = await act(h, 'open-hit', { id })
     assert.match(reopened.effects.find((effect) => effect.type === 'toast')?.text ?? '', /已删除/)
     await until(feed, (data) => data.query === title && !data.hits?.some((item) => item.title === title), '刷新已搜索列表')
@@ -607,7 +615,7 @@ test('分层浏览：空层、末页、修改、删除后回到最近的有效�
   const { view } = await h.view('memory-home', { sessionId: 's1' })
   await tap(view.children.flatMap((node) => node.items ?? []).find((item) => item.action?.args?.confirmed))
   await until(feed, (data) => data.layerRows?.length === 8 && !data.layerPages?.length, '回到前一页')
-  assert.equal((await isolated.read(row.action.args.id)).record.status, 'deleted')
+  assert.equal((await isolated.read(row.action.args.id)).code, 'not_found', '详情页删除是永久的，原记录不可再读')
   assert.equal(other.data.layer, undefined)
   await act(h, 'layer-back')
   await until(feed, (data) => data.layers?.find((row) => row.title === '硬规则')?.trailing === '8  ›', '计数已变')

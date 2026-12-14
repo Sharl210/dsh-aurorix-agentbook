@@ -271,7 +271,8 @@ test('real AgentLoop admits memory full, delta, and rebase across compaction and
 
     assert.equal((await backend.deleteMessageMemory(source)).ok, true)
     const deleted = await backend.read(saved.record.id)
-    assert.equal(deleted.record.status, 'deleted')
+    assert.equal(deleted.ok, false, 'message forget must permanently remove the record, not leave a restorable tombstone')
+    assert.equal(deleted.code, 'not_found')
     const dropRequest = await runtime.turn('Forget the reply; next request sees only the removal.')
     const drop = memoryMessages(dropRequest, DELTA)
     assert.equal(drop.length, 2)

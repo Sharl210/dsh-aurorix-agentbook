@@ -1,6 +1,8 @@
 # 维护文档
 
-## 1.16.2 当前契约
+## 1.17.0 当前契约
+
+普通删除统一走 backend.deleteMemory。沿用 abook v1.9.7 的库锁，按唯一 ID 和修订核实记录与库内附件归属，移除后只认 memory read 的 NOT_FOUND。不要换回 memory delete，它只会标记删除。旧回收站只供历史记录使用，不自动清理。
 
 下面的章节记录历史版本。当前安装和使用以 README、CLI 与实际测试为准。插件内置 abook v1.9.7 的 15 个平台文件，按正式发行的 SHA-256 摘要核对，不再联网安装。保留独立的宿主与原生桥测试，运行前指定 DSH_GO_PLUGIN_KIT；用专属临时 HOME、DSH_HOME 和 ABOOK_ROOT，不接入个人库。
 
