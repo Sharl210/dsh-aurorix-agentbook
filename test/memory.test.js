@@ -232,38 +232,90 @@ test('面板写入：存进 long_term 并可读回', async () => {
   h.dispose()
 })
 
-test('原生详情确认删除：取消、过期确认、记忆和凭据分别回读', async () => {
+test('原生详情一键永久删除普通记忆：不弹确认，成功后读不回来，重复点按不重发', async () => {
   const h = await host()
   const backend = createBackend({ root: TEST_ROOT })
   const name = `delete-fixture-${stamp()}`
   const record = await seed(backend, name)
+  try {
+    await act(h, 'open-hit', { id: record.id })
+    const { view } = await h.view('memory-home', { sessionId: 's1' }, { locale: 'zh-CN' })
+    assert.doesNotMatch(JSON.stringify(view), /detail-delete-confirm/, '普通记忆不应出现确认页')
+    assert.match(JSON.stringify(view), /"action":"detail-delete"/, '详情页要有删除按钮')
+    const deleted = await act(h, 'detail-delete')
+    assert.ok(deleted.effects.some((e) => e.type === 'toast' && e.text === '已删除'), JSON.stringify(deleted.effects))
+    assert.equal((await backend.read(record.id)).ok, false, '永久删除后必须读不回来，不能留可恢复的墓碑')
+    assert.equal((await backend.read(record.id)).code, 'not_found')
+    // 成功后详情已清掉；再点一次删除不会拿旧 revision 再发一遍，也不报成功。
+    const again = await act(h, 'detail-delete')
+    assert.ok(!again.effects.some((e) => e.type === 'toast' && e.text === '已删除'), '重复点按不能再次报已删除')
+    assert.ok((await act(h, 'open-hit', { id: record.id })).effects.some((e) => e.type === 'toast'))
+  } finally {
+    h.dispose()
+  }
+})
+
+test('原生详情：别处改过或删掉的普通记忆不能拿旧版本一键删除，也不报本条成功', async () => {
+  const h = await host()
+  const backend = createBackend({ root: TEST_ROOT })
+  const changed = await seed(backend, `delete-changed-${stamp()}`)
+  const gone = await seed(backend, `delete-gone-${stamp()}`)
+  try {
+    // 别处改了：旧 revision 删除被拒，详情失去编辑/删除资格，记录仍是新内容。
+    await act(h, 'open-hit', { id: changed.id })
+    const newer = await backend.update({ id: changed.id, revision: changed.revision, body: '另一个入口更新' })
+    assert.ok(newer.ok, newer.reason)
+    const conflict = await act(h, 'detail-delete')
+    assert.ok(conflict.effects.some((e) => e.type === 'toast' && /已变更/.test(e.text)), JSON.stringify(conflict.effects))
+    assert.ok(!conflict.effects.some((e) => e.type === 'toast' && e.text === '已删除'))
+    assert.equal((await backend.read(changed.id)).record.content, '另一个入口更新')
+    let { view } = await h.view('memory-home', { sessionId: 's1' }, { locale: 'zh-CN' })
+    assert.doesNotMatch(JSON.stringify(view), /detail-edit|detail-delete/, '冲突后的旧详情不能再编辑或删除')
+    await act(h, 'open-hit', { id: changed.id })
+    const deleted = await act(h, 'detail-delete')
+    assert.ok(deleted.effects.some((e) => e.type === 'toast' && e.text === '已删除'))
+    assert.equal((await backend.read(changed.id)).code, 'not_found')
+
+    // 别处已经删了：旧详情点删除只得到 not_found，不报「已删除」，并清掉旧详情。
+    await act(h, 'open-hit', { id: gone.id })
+    const removed = await backend.deleteMemory({ id: gone.id, plane: gone.plane, revision: gone.revision })
+    assert.ok(removed.ok, removed.reason)
+    const missing = await act(h, 'detail-delete')
+    assert.ok(missing.effects.some((e) => e.type === 'toast' && /已变更|不存在/.test(e.text)), JSON.stringify(missing.effects))
+    assert.ok(!missing.effects.some((e) => e.type === 'toast' && e.text === '已删除'))
+    ;({ view } = await h.view('memory-home', { sessionId: 's1' }, { locale: 'zh-CN' }))
+    assert.doesNotMatch(JSON.stringify(view), /detail-edit|detail-delete/)
+  } finally {
+    h.dispose()
+  }
+})
+
+test('原生详情凭据删除仍需确认：取消、过期确认与变更冲突后回读', async () => {
+  const h = await host()
+  const backend = createBackend({ root: TEST_ROOT })
+  const name = `delete-vault-${stamp()}`
   const confirm = async () => {
     const { effects } = await act(h, 'detail-delete')
     assert.ok(effects.some((e) => e.type === 'refresh'))
     const { view } = await h.view('memory-home', { sessionId: 's1' }, { locale: 'zh-CN' })
     const prompt = view.children.find((node) => node.type === 'callout')?.text ?? ''
     assert.match(prompt, /永久删除/)
-    if (prompt.includes('凭据')) assert.match(prompt, /无法撤销/)
-    else {
-      assert.match(prompt, /记忆.*附件/, '原生详情必须说明库内附件一并删除')
-      assert.match(prompt, /无法恢复/, '原生详情必须说明不可恢复')
-    }
+    assert.match(prompt, /凭据/)
+    assert.match(prompt, /无法撤销/)
     const buttons = view.children.flatMap((x) => x.items ?? []).filter((x) => x.action?.id === 'detail-delete-confirm')
     assert.equal(buttons.length, 2)
     return buttons.find((x) => x.action.args.confirmed).action.args
   }
   try {
-    await act(h, 'open-hit', { id: record.id })
+    assert.equal((await backend.vaultPut({ ident: name, purpose: 'fixture', body: 'synthetic' })).ok, true)
+    await act(h, 'open-vault', { ident: name })
     const first = await confirm()
     await act(h, 'detail-delete-confirm', { ...first, confirmed: false })
-    await act(h, 'detail-delete-confirm', first)
-    assert.equal((await backend.read(record.id)).record.status, 'active')
+    assert.equal((await backend.vaultGet(name)).ok, true, '取消确认不能删除凭据')
     const second = await confirm()
-    const deleted = await act(h, 'detail-delete-confirm', second)
-    assert.ok(deleted.effects.some((e) => e.type === 'toast' && e.text === '已删除'))
-    assert.equal((await backend.read(record.id)).ok, false, '永久删除后必须读不回来，不能留可恢复的墓碑')
-    assert.equal((await backend.read(record.id)).code, 'not_found')
-    assert.ok((await act(h, 'open-hit', { id: record.id })).effects.some((e) => e.type === 'toast'))
+    await act(h, 'detail-delete-confirm', second)
+    assert.equal((await backend.vaultGet(name)).ok, false)
+    assert.ok(!(await backend.vaultList()).items.some((x) => x.ident === name))
 
     assert.equal((await backend.vaultPut({ ident: name, purpose: 'fixture', body: 'synthetic' })).ok, true)
     await act(h, 'open-vault', { ident: name })
@@ -275,7 +327,6 @@ test('原生详情确认删除：取消、过期确认、记忆和凭据分别�
     const current = await confirm()
     await act(h, 'detail-delete-confirm', current)
     assert.equal((await backend.vaultGet(name)).ok, false)
-    assert.ok(!(await backend.vaultList()).items.some((x) => x.ident === name))
   } finally {
     h.dispose()
   }
@@ -611,9 +662,8 @@ test('分层浏览：空层、末页、修改、删除后回到最近的有效�
   assert.equal(restored.layer, 'rules')
   assert.equal(restored.layerRows.length, 1)
   await tap(restored.layerRows[0])
-  await act(h, 'detail-delete')
-  const { view } = await h.view('memory-home', { sessionId: 's1' })
-  await tap(view.children.flatMap((node) => node.items ?? []).find((item) => item.action?.args?.confirmed))
+  const removed = await act(h, 'detail-delete')
+  assert.ok(removed.effects.some((e) => e.type === 'toast' && e.text === '已删除'), JSON.stringify(removed.effects))
   await until(feed, (data) => data.layerRows?.length === 8 && !data.layerPages?.length, '回到前一页')
   assert.equal((await isolated.read(row.action.args.id)).code, 'not_found', '详情页删除是永久的，原记录不可再读')
   assert.equal(other.data.layer, undefined)
@@ -634,10 +684,7 @@ test('原生编辑与删除冲突均阻止沿用旧内容；重读恢复编辑�
     let submit = () => act(h, 'detail-save', old)
     if (mode === 'delete') {
       await act(h, 'detail-cancel')
-      await act(h, 'detail-delete')
-      const { view } = await h.view('memory-home', { sessionId: 's1' })
-      const { action } = view.children.flatMap((node) => node.items ?? []).find((item) => item.action?.args?.confirmed)
-      submit = () => act(h, action.id, action.args)
+      submit = () => act(h, 'detail-delete')
     }
     const prior = (await SEED.read(record.id)).record
     const newer = await SEED.update({ id: record.id, revision: prior.revision, body: `另一个入口更新了 ${mode}` })

@@ -1,20 +1,21 @@
 // 真实宿主入口：AgentLoop → ToolsService(native) → attachHost 注册的 aurorix_batch。
 // 模型由本地脚本 adapter 顶替，库是临时目录里的真实内置后端；不读个人库、不改 profile。
 //
-// 覆盖用户实际遇到的四件事：
+// 覆盖用户实际遇到的几件事：
 //   1) 只读调用夹带 set:{title,content,read_when} 与 to_plane（截图里模型多写的参数）
 //      不能失败，结果要回 ignored_fields；
-//   2) 明确指令“我授权你删除这条记忆”在同一轮预演 + 应用后永久删除（read → not_found），
-//      同一 plan 不能重放；
-//   3) “删除这条记忆”预演，下一轮用户消息“确认删除”用同一 plan 永久删除，之后不能重放；
-//   4) 取消、或中间夹一条无关消息之后再确认，都不能删。
+//   2) 截图里的 {action:delete, plane, offset, limit, projection} 没带 apply 就只是预览，
+//      即使用户下一句只回「要」，再发一次同样的调用也还是预览，不会偷偷删除；
+//   3) 直接 {action:delete, ids|plane, apply:true} 没有既有预览也能删，多余参数被过滤；
+//   4) 显式目标优先于随行的旧 plan；只带 plan 仍兼容且只能用一次；
+//   5) 删除后记录、库内附件都消失，不产生新备份/墓碑，原附件、邻居、其他平面不动。
 //
 // 默认用仓库源码；要交叉验证已安装的版本：
 //   AGB_PACKAGE_DIR=/root/.dsh/profiles/web/node_modules/dsh-aurorix-agentbook \
 //     node --test test/batch-runtime.test.js
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { mkdtemp, realpath, rm } from 'node:fs/promises'
+import { access, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -199,8 +200,12 @@ async function setup({ base, signal, label }) {
     assert.equal(written.ok, true, written.reason)
     return written.record.id
   }
+  const attach = async (id, file) => {
+    const r = await backend.raw(['attach', 'add', id, file])
+    assert.equal(r.ok, true, r.stderr || r.reason)
+  }
 
-  return { backend, close, log, root, turn, write }
+  return { backend, close, log, root, turn, write, attach }
 }
 
 async function withRuntime(t, name, run) {
@@ -216,6 +221,23 @@ async function withRuntime(t, name, run) {
     try { await rt?.close() } finally { await iso.restore() }
   }
 }
+
+const gone = path => assert.rejects(access(path), { code: 'ENOENT' })
+const exists = async path => access(path).then(() => true, () => false)
+// 删除后记录目录和墓碑目录里不能出现任何以该 ID 命名的残留。
+async function assertNoResidue(dirs, id) {
+  for (const parent of dirs) {
+    let names
+    try { names = await readdir(parent) } catch (error) {
+      if (error.code === 'ENOENT') continue
+      throw error
+    }
+    const leftovers = names.filter(name => name === id || name.startsWith(`${id}-`) || name.startsWith(`${id}.`))
+    assert.deepEqual(leftovers, [], `${parent} 里还有残留：${leftovers.join(', ')}`)
+  }
+}
+const recordsDir = (rt, plane) => join(rt.root, 'planes', plane, 'records')
+const tombDir = rt => join(rt.root, 'planes', 'tombstones', 'records')
 
 test('截图参数：read 夹带 set/to_plane 仍成功并回 ignored_fields', { skip }, async (t) => {
   await withRuntime(t, 'read', async (rt) => {
@@ -247,127 +269,202 @@ test('截图参数：read 夹带 set/to_plane 仍成功并回 ignored_fields', {
   })
 })
 
-test('明确授权：同轮预演 + 应用永久删除，plan 不能重放', { skip }, async (t) => {
-  await withRuntime(t, 'authorized', async (rt) => {
+test('截图删除预览无 apply 保持预览；用户回「要」再预览也不删', { skip }, async (t) => {
+  await withRuntime(t, 'preview', async (rt, iso) => {
     const id = await rt.write('rules', '待删虚构规则', '这条只用于隔离测试。')
-    let applied
-    const { results } = await rt.turn('我授权你删除这条记忆', [
-      () => ({ args: { action: 'delete', ids: [id] } }),
-      (state) => {
-        applied = state.results.at(-1)?.plan
-        return { args: { action: 'delete', apply: true, plan: applied } }
-      },
-      () => ({ args: { action: 'delete', apply: true, plan: applied } }),
-    ])
-    const [preview, appliedResult, replay] = results.map((row) => row.parsed)
-    assert.equal(preview.ok, true, `预演应成功：${results[0]?.raw}`)
-    assert.equal(preview.apply, false)
-    assert.equal(typeof preview.plan, 'string', `预演要回一次性 plan：${results[0]?.raw}`)
-    assert.equal(preview.items[0].result, 'planned')
-    assert.equal(appliedResult.ok, true, `已明确授权，应用应成功：${results[1]?.raw}`)
-    assert.equal(appliedResult.apply, true)
-    assert.equal(appliedResult.changed, 1, `应用要真删一条：${results[1]?.raw}`)
-    assert.equal(appliedResult.failed, 0)
-    // 永久删除：后端按 ID 读不到这条记录，报 not_found。
-    const gone = await rt.backend.read(id)
-    assert.equal(gone.ok, false, `删除后不该还能读到：${JSON.stringify(gone).slice(0, 300)}`)
-    assert.equal(gone.code, 'not_found', `删除后应按 not_found 报：${JSON.stringify(gone).slice(0, 300)}`)
-    // 不软删：回收站里也不该留下这条。
-    const trash = await rt.backend.raw(['memory', 'trash', '--json'])
-    assert.equal(trash.ok, true, trash.reason)
-    assert.equal(trash.json?.total, 0, `永久删除不该留墓碑：${JSON.stringify(trash.json).slice(0, 300)}`)
-    // 同一 plan 不能重放。
-    assert.equal(replay.ok, false, `plan 不能重放：${results[2]?.raw}`)
-    assert.equal((await rt.backend.read(id)).ok, false)
-  })
-})
-
-test('跨回合确认：预演后新消息“确认删除”用原 plan 永久删除，之后不能重放', { skip }, async (t) => {
-  await withRuntime(t, 'confirm', async (rt) => {
-    const id = await rt.write('rules', '准备删除的虚构规则', '这条只用于隔离测试。')
-    const first = await rt.turn('删除这条记忆', [
-      () => ({ args: { action: 'delete', ids: [id] } }),
-    ])
-    const preview = first.results[0].parsed
-    // 下一轮要用的 plan 只能来自这一轮真实的 tool/result，不能提前预取。
-    const previewed = preview.plan
-    assert.equal(preview.ok, true, `预演应成功：${first.results[0].raw}`)
-    assert.equal(typeof preview.plan, 'string', `预演要回一次性 plan：${first.results[0].raw}`)
-    // 预演不写：此刻还是 active，修订号未变。
+    const source = join(iso.base, 'source.txt')
+    await writeFile(source, 'attachment-source')
+    await rt.attach(id, source)
+    const dir = recordsDir(rt, 'rules')
+    const refs = join(dir, `${id}-refs`, 'source.txt')
     const before = await rt.backend.read(id)
-    assert.equal(before.ok, true)
-    assert.equal(before.record.status, 'active')
-    assert.equal(Number(before.record.revision), 1)
-    assert.ok(!('apply' in preview) || preview.apply === false)
+    assert.equal(await exists(refs), true, '预演前附件副本应存在')
 
-    // 先原样带上 plan 应用一次；若宿主改用别的 plan，下一轮的真实错误会写进诊断。
-    const second = await rt.turn('确认删除', [
-      () => ({ args: { action: 'delete', apply: true, plan: previewed } }),
-    ])
-    const [applied, replay] = second.results.map((row) => row.parsed)
-    assert.equal(applied.ok, true, `紧接着确认应能删：${second.results[0].raw}`)
-    assert.equal(applied.changed, 1, `确认后要真删：${second.results[0].raw}`)
-    const gone = await rt.backend.read(id)
-    assert.equal(gone.ok, false, `删除后不该还能读到：${JSON.stringify(gone).slice(0, 300)}`)
-    assert.equal(gone.code, 'not_found')
-    const trash = await rt.backend.raw(['memory', 'trash', '--json'])
-    assert.equal(trash.ok, true, trash.reason)
-    assert.equal(trash.json?.total, 0, `永久删除不该留墓碑：${JSON.stringify(trash.json).slice(0, 300)}`)
+    // 截图里的调用：带 plane/offset/limit/projection，但没带 apply。
+    const previewArgs = { action: 'delete', plane: 'rules', offset: 0, limit: 8, projection: 'content' }
+    const first = await rt.turn('删掉规则里这条记忆', [() => ({ args: previewArgs })])
+    const preview = first.results[0].parsed
+    assert.equal(first.calls.length, 1)
+    assert.equal(preview.ok, true, first.results[0].raw)
+    assert.equal(preview.apply, false, `没带 apply 必须只是预览：${first.results[0].raw}`)
+    assert.equal(preview.changed, 0)
+    assert.equal(preview.items[0].id, id)
+    assert.equal(preview.items[0].result, 'planned')
+    assert.ok(preview.ignored_fields.includes('projection'), `delete 不该用 projection：${first.results[0].raw}`)
+    // 预览不写：记录、修订号、附件副本都还在。
+    const afterPreview = await rt.backend.read(id)
+    assert.equal(afterPreview.ok, true)
+    assert.equal(afterPreview.record.status, 'active')
+    assert.equal(Number(afterPreview.record.revision), Number(before.record.revision))
+    assert.equal(await exists(refs), true)
+    assert.equal(await readFile(refs, 'utf8'), 'attachment-source')
 
-    // 再一轮“确认删除”都不能复活同一个 plan。
-    const third = await rt.turn('确认删除', [
-      () => ({ args: { action: 'delete', apply: true, plan: previewed } }),
-    ])
-    assert.equal(third.results[0].parsed.ok, false, `旧 plan 不能再用：${third.results[0].raw}`)
-    assert.equal((await rt.backend.read(id)).ok, false)
+    // 下一句用户只回「要」：模型若再发同样的无 apply 预览，也必须还是预览，不能偷删。
+    const second = await rt.turn('要', [() => ({ args: previewArgs })])
+    const again = second.results[0].parsed
+    assert.equal(again.ok, true, second.results[0].raw)
+    assert.equal(again.apply, false, `用户说「要」但调用没带 apply，仍只是预览：${second.results[0].raw}`)
+    assert.equal(again.changed, 0)
+    const still = await rt.backend.read(id)
+    assert.equal(still.ok, true, '预览不能被「要」触发成删除')
+    assert.equal(still.record.status, 'active')
+    assert.equal(Number(still.record.revision), Number(before.record.revision))
+    assert.equal(await exists(refs), true)
+    assert.equal(await exists(join(dir, `${id}.json`)), true)
+    assert.equal((await rt.backend.raw(['memory', 'trash', '--json'])).json.total, 0, '不该生成墓碑')
   })
 })
 
-test('取消后再确认：不能删', { skip }, async (t) => {
-  await withRuntime(t, 'cancel', async (rt) => {
-    const id = await rt.write('rules', '取消后不该删的虚构规则', '这条只用于隔离测试。')
-    const first = await rt.turn('删除这条记忆', [
-      () => ({ args: { action: 'delete', ids: [id] } }),
-    ])
-    const previewed = first.results[0].parsed.plan
-    assert.equal(typeof previewed, 'string', `先要有原 plan 才能验证取消：${first.results[0].raw}`)
-    assert.equal(first.results[0].parsed.ok, true, `预演应成功：${first.results[0].raw}`)
+test('直连 apply 删 ids 无预览：记录与附件消失，不生成备份或墓碑，原件和别的平面不动', { skip }, async (t) => {
+  await withRuntime(t, 'direct-ids', async (rt, iso) => {
+    const id = await rt.write('rules', '直连删除的规则', '这条只用于隔离测试。')
+    const neighbour = await rt.write('rules', '同层邻居', '不能被顺带删掉。')
+    const other = await rt.write('profile', '另一平面', '也不能动。')
+    const source = join(iso.base, 'source.txt')
+    await writeFile(source, 'original-source')
+    await rt.attach(id, source)
+    await rt.attach(neighbour, source)
+    await rt.attach(other, source)
+    const dir = recordsDir(rt, 'rules')
+    const profileDir = recordsDir(rt, 'profile')
+    const refs = join(dir, `${id}-refs`, 'source.txt')
 
-    const cancelled = await rt.turn('取消', [
-      () => ({ args: { action: 'delete', apply: true, plan: previewed } }),
+    // 没有任何既有预览、也没有 plan：直接按 ids 删除。
+    const { results, calls } = await rt.turn('删掉这条记忆', [
+      () => ({ args: { action: 'delete', apply: true, ids: [id] } }),
     ])
-    assert.equal(cancelled.results[0].parsed.ok, false, `取消后不该删：${cancelled.results[0].raw}`)
-    assert.equal((await rt.backend.read(id)).record?.status, 'active')
+    assert.equal(calls.length, 1)
+    const result = results[0].parsed
+    assert.equal(result.ok, true, results[0].raw)
+    assert.equal(result.apply, true, results[0].raw)
+    assert.equal(result.changed, 1, results[0].raw)
+    assert.equal(result.failed, 0)
+    assert.equal(result.items[0].id, id)
+    assert.equal(result.items[0].result, 'applied')
+    assert.equal(result.items[0].permanent, true)
+    assert.equal(result.items[0].attachments, 1)
 
-    const later = await rt.turn('确认删除', [
-      () => ({ args: { action: 'delete', apply: true, plan: previewed } }),
-    ])
-    assert.equal(later.results[0].parsed.ok, false, `取消后再说确认也不能删：${later.results[0].raw}`)
-    const after = await rt.backend.read(id)
-    assert.equal(after.ok, true, '记录必须还在')
-    assert.equal(after.record.status, 'active')
-    assert.equal(Number(after.record.revision), 1, '预演与应用都不能改修订号')
+    // 记录文件和附件副本都真没了，墓碑目录也不留痕。
+    assert.equal((await rt.backend.read(id)).code, 'not_found')
+    await gone(join(dir, `${id}.json`))
+    await gone(join(dir, `${id}-refs`))
+    await gone(refs)
+    await assertNoResidue([dir, tombDir(rt)], id)
+    assert.equal((await rt.backend.raw(['memory', 'trash', '--json'])).json.total, 0, '永久删除不该生成墓碑')
+    // 删除过程中不留下库锁或临时别名文件。
+    const leftovers = (await readdir(iso.base)).filter(name => name.endsWith('.lock') || name.includes('.aliases-'))
+    assert.deepEqual(leftovers, [], `删除后残留了锁或临时文件：${leftovers.join(', ')}`)
+
+    // 原件、同层邻居及其附件、另一平面及其附件都原样。
+    assert.equal(await readFile(source, 'utf8'), 'original-source')
+    const keptNeighbour = await rt.backend.read(neighbour)
+    assert.equal(keptNeighbour.record.status, 'active')
+    assert.equal(await readFile(join(dir, `${neighbour}-refs`, 'source.txt'), 'utf8'), 'original-source')
+    const keptOther = await rt.backend.read(other)
+    assert.equal(keptOther.record.status, 'active')
+    assert.equal(keptOther.record.plane, 'profile')
+    assert.equal(await readFile(join(profileDir, `${other}-refs`, 'source.txt'), 'utf8'), 'original-source')
+    assert.equal(await exists(join(dir, `${neighbour}.json`)), true)
   })
 })
 
-test('中间夹无关消息后确认：不能删', { skip }, async (t) => {
-  await withRuntime(t, 'unrelated', async (rt) => {
-    const id = await rt.write('rules', '无关消息后不该删的虚构规则', '这条只用于隔离测试。')
-    const first = await rt.turn('删除这条记忆', [
+test('直连 apply 按 plane 整层删除并过滤多余参数，只删目标层', { skip }, async (t) => {
+  await withRuntime(t, 'direct-plane', async (rt, iso) => {
+    const a = await rt.write('rules', '规则甲', '甲')
+    const b = await rt.write('rules', '规则乙', '乙')
+    const keep = await rt.write('profile', '用户画像', '别动')
+    const source = join(iso.base, 'source.txt')
+    await writeFile(source, 'plane-source')
+    await rt.attach(a, source)
+    await rt.attach(keep, source)
+
+    const noise = {
+      set: { title: '不该被写', content: '不该被写', read_when: '' },
+      changes: [{ id: keep, set: { title: '不该被改' } }],
+      to_plane: 'profile',
+      status: 'deleted',
+      projection: 'content',
+    }
+    const { results } = await rt.turn('删掉规则这一层', [
+      () => ({ args: { action: 'delete', apply: true, plane: 'rules', limit: 8, ...noise } }),
+    ])
+    const result = results[0].parsed
+    assert.equal(result.ok, true, results[0].raw)
+    assert.equal(result.apply, true, results[0].raw)
+    assert.equal(result.changed, 2, results[0].raw)
+    assert.equal(result.failed, 0)
+    // 只报被忽略的字段名，不回传被丢弃的正文。
+    for (const key of ['set', 'changes', 'to_plane', 'status', 'projection']) {
+      assert.ok(result.ignored_fields.includes(key), `应报 ignored_fields 含 ${key}：${results[0].raw}`)
+    }
+    assert.equal(JSON.stringify(result).includes('不该被写'), false, '被丢弃的值不能回显')
+    assert.equal(JSON.stringify(result).includes('不该被改'), false)
+
+    for (const id of [a, b]) {
+      assert.equal((await rt.backend.read(id)).code, 'not_found')
+      await assertNoResidue([recordsDir(rt, 'rules'), tombDir(rt)], id)
+    }
+    await gone(join(recordsDir(rt, 'rules'), `${a}-refs`))
+    // 另一平面与它的附件原样。
+    const profile = await rt.backend.read(keep)
+    assert.equal(profile.ok, true)
+    assert.equal(profile.record.status, 'active')
+    assert.equal(profile.record.title, '用户画像')
+    assert.equal(profile.record.content, '别动')
+    assert.equal(await readFile(join(recordsDir(rt, 'profile'), `${keep}-refs`, 'source.txt'), 'utf8'), 'plane-source')
+    assert.equal(await readFile(source, 'utf8'), 'plane-source')
+    assert.equal((await rt.backend.raw(['memory', 'trash', '--json'])).json.total, 0)
+  })
+})
+
+test('显式目标优先于随行旧 plan，只删目标不按 plan 删别的', { skip }, async (t) => {
+  await withRuntime(t, 'precedence', async (rt) => {
+    const a = await rt.write('rules', '甲', '甲')
+    const b = await rt.write('rules', '乙', '乙')
+    const preview = await rt.turn('先看看要删哪些', [
+      () => ({ args: { action: 'delete', ids: [a, b] } }),
+    ])
+    const plan = preview.results[0].parsed.plan
+    assert.equal(typeof plan, 'string', `预演要回 plan：${preview.results[0].raw}`)
+
+    // 显式目标只有 a，同时带上覆盖 [a,b] 的旧 plan：必须只删 a，plan 记进 ignored_fields。
+    const applied = await rt.turn('只要删甲这条', [
+      () => ({ args: { action: 'delete', apply: true, ids: [a], plan } }),
+    ])
+    const result = applied.results[0].parsed
+    assert.equal(result.ok, true, applied.results[0].raw)
+    assert.equal(result.changed, 1, applied.results[0].raw)
+    assert.ok(result.ignored_fields.includes('plan'), `显式目标优先时 plan 应被忽略：${applied.results[0].raw}`)
+    assert.equal((await rt.backend.read(a)).code, 'not_found')
+    assert.equal((await rt.backend.read(b)).record.status, 'active')
+  })
+})
+
+test('只带 plan 的旧调用仍兼容且只能使用一次', { skip }, async (t) => {
+  await withRuntime(t, 'plan-once', async (rt) => {
+    const id = await rt.write('rules', '计划删除', '只用于隔离测试。')
+    const preview = await rt.turn('删除这条记忆', [
       () => ({ args: { action: 'delete', ids: [id] } }),
     ])
-    const previewed = first.results[0].parsed.plan
-    assert.equal(typeof previewed, 'string', `先要有原 plan 才能验证无关消息：${first.results[0].raw}`)
-    assert.equal(first.results[0].parsed.ok, true, `预演应成功：${first.results[0].raw}`)
+    const plan = preview.results[0].parsed.plan
+    assert.equal(typeof plan, 'string', `预演要回 plan：${preview.results[0].raw}`)
+    assert.equal((await rt.backend.read(id)).record.status, 'active', '预演不写')
 
-    await rt.turn('今天星期几', [])
-    const later = await rt.turn('确认删除', [
-      () => ({ args: { action: 'delete', apply: true, plan: previewed } }),
+    const applied = await rt.turn('好', [
+      () => ({ args: { action: 'delete', apply: true, plan } }),
     ])
-    assert.equal(later.results[0].parsed.ok, false, `中间有别的消息就不能确认：${later.results[0].raw}`)
-    const after = await rt.backend.read(id)
-    assert.equal(after.ok, true, '记录必须还在')
-    assert.equal(after.record.status, 'active')
-    assert.equal(Number(after.record.revision), 1)
+    const done = applied.results[0].parsed
+    assert.equal(done.ok, true, applied.results[0].raw)
+    assert.equal(done.changed, 1, applied.results[0].raw)
+    assert.equal((await rt.backend.read(id)).code, 'not_found')
+
+    // 同一 plan 不能重放：已经消费，且已无目标。
+    const replay = await rt.turn('再删一次', [
+      () => ({ args: { action: 'delete', apply: true, plan } }),
+    ])
+    const again = replay.results[0].parsed
+    assert.equal(again.ok, false, `旧 plan 不能再用：${replay.results[0].raw}`)
+    assert.match(String(again.reason), /plan/, replay.results[0].raw)
+    assert.equal((await rt.backend.read(id)).code, 'not_found')
   })
 })

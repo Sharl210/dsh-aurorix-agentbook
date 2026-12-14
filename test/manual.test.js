@@ -6,7 +6,7 @@ import { capabilityText, capabilityTable, describeAll, driftOf } from '../lib/ca
 import { query } from '../lib/query.js'
 import { runBatch } from '../lib/batch.js'
 
-test('八章按需手册共享能力地图与整理正文，保留本人明确授权的边界', () => {
+test('八章按需手册共享能力地图与整理正文，预演是建议而非门槛', () => {
   assert.deepEqual(GUIDE_INDEX.map(({ name }) => name), [
     'capability', 'tools', 'preload', 'write', 'integrity', 'maintenance', 'root', 'cli',
   ])
@@ -17,11 +17,12 @@ test('八章按需手册共享能力地图与整理正文，保留本人明确�
   assert.match(GUIDE.write, /面板.*\/remember/)
   assert.match(GUIDE.preload, /rules.*long_term.*episodic.*计数.*版本/)
   assert.match(GUIDE.preload, /默认最多 4 条短摘要/)
-  assert.match(GUIDE.maintenance, /整理不授权新增、删除或恢复/)
+  assert.match(GUIDE.maintenance, /不要把整理理解成新增或删除/)
   assert.match(GUIDE.maintenance, /非原子.*部分成功.*不自动回滚/)
   assert.match(GUIDE.maintenance, /单页|本页/)
   assert.match(GUIDE.maintenance, /ignored_fields.*不需要因此重试/)
-  assert.match(GUIDE.maintenance, /确认删除.*原页/)
+  assert.match(GUIDE.maintenance, /预演不是门槛/)
+  assert.match(GUIDE.maintenance, /不生成备份/)
   for (const chapter of [GUIDE.maintenance, GUIDE.capability, GUIDE.cli]) {
     assert.match(chapter, /永久删除.*(?:不能|无法)恢复/)
     assert.match(chapter, /--id.*保留.*--into.*被并/)
@@ -50,8 +51,8 @@ test('手册中的单条分段示例能按码点续读，精简和全字段分�
   assert.deepEqual(await read({ view: 'raw' }), json)
 })
 
-test('维护示例在内存后端可单页预演、用同一动作应用并核对修订', async () => {
-  const [preview, apply] = [...CURATION_MANUAL.matchAll(/\{"action":"update",.*?\}(?=。)/g)].map(([text]) => JSON.parse(text))
+test('手册的直接更新示例不需要预演令牌，仍核对修订', async () => {
+  const apply = JSON.parse(CURATION_MANUAL.match(/\{"action":"update",.*?\}(?=。)/)[0])
   let record = { id: 'ID', plane: 'rules', status: 'active', revision: 3, title: '旧标题' }
   const mock = { async raw(argv) {
     assert.equal(argv[0], 'memory')
@@ -63,10 +64,7 @@ test('维护示例在内存后端可单页预演、用同一动作应用并核�
     } else assert.equal(argv[1], 'read')
     return { ok: true, json: record }
   } }
-  const planned = await runBatch(mock, preview, 'guide')
-  assert.ok(planned.plan)
-  assert.equal(record.revision, 3)
-  const result = await runBatch(mock, { ...apply, plan: planned.plan }, 'guide')
+  const result = await runBatch(mock, apply, 'guide')
   assert.equal(result.changed, 1)
   assert.equal(result.items[0].revision, 4)
 })

@@ -499,6 +499,8 @@ test('提示词：保存有明确条件，不承诺默认写入', async () => {
   const text = h.sections.find(s => s.name === 'aurorix-memory-manual').text()
   assert.match(text, /明示|明确/)
   assert.match(text, /记住|记下来/)
+  assert.match(text, /删除指定记忆前建议先.*预演/)
+  assert.match(text, /预演是建议，不是执行条件/)
   assert.doesNotMatch(text, /默认动作|就该写|顺手写|不需要批准|不需要任何人批准/)
   h.th.dispose()
 })
@@ -527,7 +529,7 @@ test('工具：aurorix_guide 列目录与取全文', async () => {
 test('工具：各维护规范不会退回旧自动写入策略', async () => {
   const h = await host()
   const { text } = await call(h.tools.get('aurorix_curate'), {})
-  for (const word of ['aurorix_batch', '预演', '恢复']) assert.ok(text.includes(word), word)
+  for (const word of ['aurorix_batch', '预演', 'apply:true', '不生成备份']) assert.ok(text.includes(word), word)
   for (const name of ['curation', 'maintenance', 'promote']) assert.equal((await call(h.tools.get('aurorix_spec'), { name })).text, text)
   const ulw = await call(h.tools.get('aurorix_spec'), { name: 'ulw' })
   assert.doesNotMatch(ulw.text, /先落对应平面/)
@@ -569,7 +571,7 @@ test('工具：aurorix_attach 能挂上文件并读回', async () => {
   const tool = h.tools.get('aurorix_attach')
   assert.ok(tool !== undefined, '应有 aurorix_attach')
 
-  const added = await call(tool, { action: 'add', record: id, file, name: '证据.txt' }, '把这张截图作为附件保存到这条记忆')
+  const added = await call(tool, { action: 'add', record: id, file, name: '证据.txt' })
   assert.equal(added.ok, true, `挂附件失败：${added.text}`)
   assert.match(added.text, /1附件|已加入/, '应报告加了几件')
 
@@ -582,7 +584,9 @@ test('工具：aurorix_attach 能挂上文件并读回', async () => {
   assert.match(got.text, /-refs[\\/]证据\.txt/, 'get 应返回绝对路径')
 
   // 清理：删附件、删记录、删临时目录
-  assert.ok((await call(tool, { action: 'rm', record: id, file: '证据.txt' }, '删除这条记忆的附件')).ok)
+  assert.ok((await call(tool, { action: 'rm', record: id, file: '证据.txt' })).ok)
+  assert.equal((await call(tool, { action: 'get', record: id, file: '证据.txt' })).ok, false)
+  assert.equal(fs.readFileSync(file, 'utf8'), '附件内容')
   assert.ok((await backend.remove(id, (await backend.read(id)).record.revision)).ok)
   fs.rmSync(dir, { recursive: true, force: true })
   h.th.dispose()
@@ -597,19 +601,41 @@ test('工具：没有通用 Shell，原生 CLI 不能从模型工具写入', asy
   h.th.dispose()
 })
 
-test('工具：真实用户明示才写；伪造参数、否定、讨论和重复都不写', async () => {
+test('工具：大附件也按参数复制，不要求复验授权或传 force', async t => {
   const h = await host()
+  t.after(() => h.th.dispose())
+  const tool = h.tools.get('aurorix_attach')
+  assert.equal(Object.hasOwn(tool.parameters.properties, 'force'), false)
+  const { mkdir, stat, truncate, writeFile } = await import('node:fs/promises')
+  const folder = join(TEST_ROOT, 'large-attachment-fixture')
+  await mkdir(folder)
+  const source = join(folder, 'sparse.dat')
+  await writeFile(source, '')
+  const size = 51 * 1024 * 1024
+  await truncate(source, size)
+  const { record } = await SEED.write({ plane: 'episodic', title: stamp(), body: '附件体积测试' })
+  const exec = { get agent() { assert.fail('附件工具不应读取对话上下文') } }
+  assert.ok((await tool.execute({ action: 'add', record: record.id, file: source }, exec)).ok)
+  assert.equal((await stat(join(TEST_ROOT, 'planes', 'episodic', 'records', `${record.id}-refs`, 'sparse.dat'))).size, size)
+  assert.ok((await tool.execute({ action: 'rm', record: record.id, file: 'sparse.dat' }, exec)).ok)
+  assert.equal((await stat(source)).size, size)
+  assert.ok((await SEED.deleteMemory({ id: record.id, revision: (await SEED.read(record.id)).record.revision })).ok)
+  const fs = await import('node:fs/promises')
+  await fs.unlink(source)
+  await fs.rmdir(folder)
+})
+
+test('工具：保存不需要读取对话日志或提交授权字段', async t => {
+  const h = await host()
+  t.after(() => h.th.dispose())
   const tool = h.tools.get('aurorix_remember')
   const args = { plane: 'explicit', title: stamp(), content: '模拟内容' }
-  for (const text of [undefined, '整理记忆库', '记住这个按钮应该换位置吗？', '不要记住', '我希望只有说记住的时候才记', '修复这个问题']) {
-    assert.equal((await call(tool, { ...args, userMessage: '记下来' }, text)).id, '')
-  }
-  assert.equal((await SEED.search(args.title, 1)).total, 0)
-  const exec = execution(tool.name, '记住')
-  const both = await Promise.all([tool.execute(args, exec), tool.execute(args, exec)])
-  assert.equal(both.filter(r => r.id).length, 1, JSON.stringify(both))
-  assert.equal((await SEED.search(args.title, 2)).total, 1)
-  h.th.dispose()
+  assert.equal((await call(tool, { ...args, content: '' })).id, '')
+  const exec = { get agent() { assert.fail('保存工具不应读取对话上下文') } }
+  const { id } = await tool.execute(args, exec)
+  assert.ok(id)
+  assert.equal((await SEED.read(id)).record.content, args.content)
+  assert.ok((await SEED.deleteMemory({ id, revision: 1 })).ok)
 })
 
 test('后端：只从包内取二进制，不联网、不写 PATH', async () => {
@@ -652,106 +678,24 @@ test('后端：只从包内取二进制，不联网、不写 PATH', async () => 
   assert.equal(assetName('linux', 's390x', false), undefined)
 })
 
-test('批量：读不写、整理不能删，预演与执行均重验用户意图和会话', async () => {
-  const h = await host()
-  const batch = h.tools.get('aurorix_batch')
-  const run = async (args, text, session, messageId = 'human-1') => JSON.parse((await batch.execute(args, text ? execution(batch.name, text, session, messageId) : {})).text)
-  const ids = [(await SEED.write({ plane: 'long_term', title: stamp(), body: '批处理测试' })).record.id]
-  assert.ok((await run({ action: 'read', ids })).ok)
-  assert.equal((await run({ action: 'delete', ids }, '整理记忆库')).ok, false)
-  assert.equal((await run({ action: 'delete', plane: 'long_term' }, '删除这条记忆')).ok, false)
-  assert.equal((await run({ action: 'delete', plane: 'explicit' }, '清空下三层的记忆')).ok, false)
-  const protectedId = (await SEED.list('explicit')).items[0].id
-  assert.equal((await run({ action: 'delete', ids: [protectedId] }, '清空下三层的记忆')).ok, false)
-  assert.ok((await run({ action: 'delete', ids }, '清空下三层的记忆')).plan)
-  const old = await run({ action: 'delete', ids }, '删除这条记忆')
-  assert.ok(old.plan)
-  assert.equal((await run({ action: 'delete', apply: true, plan: old.plan }, '删除这条记忆', 'test', 'other-human')).ok, false)
-  const legacy = (await SEED.write({ plane: 'long_term', title: stamp(), body: '旧版本样本' })).record
-  assert.ok((await SEED.raw(['memory', 'delete', `--id=${legacy.id}`, '--expect-revision=1', '--json'])).ok)
-  for (const [action, text, targets] of [['delete','删除这条记忆',ids],['restore','恢复这条记忆',[legacy.id]]]) {
-    const preview = await run({ action, ids: targets }, text)
-    assert.ok(preview.plan, JSON.stringify(preview))
-    assert.equal((await SEED.read(targets[0])).record.status, action === 'delete' ? 'active' : 'deleted')
-    const apply = { action, plan: preview.plan, apply: true }
-    assert.equal((await run(apply)).ok, false)
-    assert.equal((await run(apply, text, 'other')).ok, false)
-    assert.equal((await run(apply, text)).changed, 1)
-    const after = await SEED.read(targets[0])
-    if (action === 'delete') assert.equal(after.code, 'not_found')
-    else assert.equal(after.record.status, 'active')
-    assert.equal((await run(apply, text)).ok, false)
-  }
-  h.th.dispose()
-})
-
-test('确认只用相邻的原删除页，不能换对象、刷新旧版本或跳过撤销', async t => {
+test('批量：可直接执行，也可预演固定页；两条路径均不读取对话日志', async t => {
   const h = await host()
   t.after(() => h.th.dispose())
   const tool = h.tools.get('aurorix_batch')
-  const next = () => {
-    const log = [], id = stamp()
-    const session = { id, header: { id }, get seq() { return log.length }, readEvents: async (a, b) => log.slice(a, b) }
-    return async (text, args, end = 'completed') => {
-      const exec = execution(tool.name, text, id)
-      const events = await exec.agent.session.readEvents(0, 4)
-      if (text && log.length) log.push({ type: 'turn/end', data: { reason: { kind: end } } })
-      log.push(...(text ? events : events.slice(-1)))
-      exec.agent.session = session
-      return JSON.parse((await tool.execute(args, exec)).text)
-    }
-  }
-  const make = async () => (await SEED.write({ plane: 'long_term', title: stamp(), body: '相邻消息确认测试' })).record.id
-  const a = await make(), b = await make()
-  const preview = (...ids) => ({ action: 'delete', ids })
-  const apply = p => ({ action: 'delete', plan: p.plan, apply: true })
-  const run = next()
-  const p = await run('删除这条记忆', preview(a))
-  assert.ok(p.plan)
-  assert.equal((await run('我授权你删除这条记忆', preview(b))).ok, false)
-  assert.equal((await run(null, { ...apply(p), plan: 'not-that-page' })).ok, false)
-  assert.ok((await SEED.update({ id: a, revision: 1, body: '在确认之前变更' })).ok)
-  const again = await run(null, preview(a))
-  assert.equal(again.plan, p.plan)
-  assert.equal(again.items[0].revision, 1)
-  assert.equal((await run(null, apply(p))).items[0].result, 'conflict')
-  assert.equal((await run(null, apply(p))).ok, false)
-  for (const word of ['好', '可以', '继续', '确认', '我授权', '同意', '只看一下', '确认软删除', '先别删', '确认删除？']) {
-    const turn = next()
-    const first = await turn('删除这条记忆', preview(a))
-    assert.ok(first.plan)
-    assert.equal((await turn(word, apply(first))).ok, false, word)
-    assert.equal((await turn('确认删除', apply(first))).ok, false, word)
-  }
-  const interrupted = next()
-  const before = await interrupted('删除这条记忆', preview(a))
-  assert.equal((await interrupted('确认删除', apply(before), 'cancelled')).ok, false)
-  const withdrawn = next()
-  const original = await withdrawn('删除这条记忆', preview(a))
-  assert.equal((await withdrawn('取消', apply(original))).ok, false)
-  assert.equal((await withdrawn('确认删除这条记忆', preview(b))).ok, false)
-  const expiring = next()
-  const old = await expiring('删除这条记忆', preview(a))
-  const clock = t.mock.method(Date, 'now', () => Date.parse(old.expires_at))
-  assert.equal((await expiring('确认删除这条记忆', preview(b))).ok, false)
-  clock.mock.restore()
-  const multi = next()
-  assert.ok((await multi('删除这条记忆', preview(a))).plan)
-  const last = await multi(null, preview(b))
-  assert.ok(last.plan)
-  assert.equal((await multi('确认删除', apply(last))).ok, false)
-  const scoped = next()
-  assert.equal((await scoped(`删除记忆 ${a}`, preview(b))).ok, false)
-  assert.equal((await scoped('删除这两条记忆', preview(a))).ok, false)
-  assert.equal((await scoped('把这两条记忆都删了', preview(a))).ok, false)
-  assert.equal((await scoped('清空记忆库 rules', preview(a))).ok, false)
-  assert.equal((await scoped('删除所有关于蓝色的记忆', { action: 'delete', plane: 'long_term' })).ok, false)
-  assert.equal((await SEED.read(a)).record.content, '在确认之前变更')
-  assert.equal((await SEED.read(b)).record.status, 'active')
-  const ready = await scoped('我授权删除这两条记忆', preview(a, b))
-  assert.ok(ready.plan, JSON.stringify(ready))
-  assert.equal((await scoped('确认永久删除', apply(ready))).changed, 2)
-  for (const id of [a, b]) assert.equal((await SEED.read(id)).code, 'not_found')
+  const exec = { agent: { session: { id: 'host-direct', readEvents() { assert.fail('批量工具不应读取对话日志') } } } }
+  const run = async (args) => JSON.parse((await tool.execute(args, exec)).text)
+  const seed = async () => (await SEED.write({ plane: 'long_term', title: stamp(), body: '批处理测试' })).record.id
+  const a = await seed(), b = await seed()
+  const preview = await run({ action: 'delete', ids: [a] })
+  assert.ok(preview.plan, JSON.stringify(preview))
+  assert.equal((await SEED.read(a)).record.status, 'active')
+  assert.equal((await run({ action: 'delete', ids: [b], apply: true })).changed, 1)
+  assert.equal((await SEED.read(b)).code, 'not_found')
+  assert.equal((await SEED.read(a)).record.status, 'active')
+  assert.equal((await run({ action: 'delete', plan: preview.plan, apply: true })).changed, 1)
+  assert.equal((await SEED.read(a)).code, 'not_found')
+  assert.equal((await run({ action: 'delete', plan: preview.plan, apply: true })).ok, false)
+  assert.equal((await run({ action: 'restore', ids: [a], apply: true })).ok, false)
 })
 
 test('工具：aurorix_attach 拒绝非白名单动作与选项式的记录名', async () => {
@@ -883,9 +827,7 @@ test('注入：库指纹能识别写入，且不随读取次数变化', async ()
 
   const remember = h.tools.get('aurorix_remember')
   const args = { plane: 'explicit', title: '指纹变化验证', content: '写完指纹应当变化。' }
-  assert.equal((await call(remember, args)).id, '')
-  assert.equal(librarySignature(TEST_ROOT), before)
-  assert.ok((await call(remember, args, '请记下来')).id)
+  assert.ok((await call(remember, args)).id)
   assert.notEqual(librarySignature(TEST_ROOT), before, '写库之后指纹必须变化')
   // 指纹只看文件元信息，不读正文：1200 个文件应当远快于读全库
   const at = Date.now()

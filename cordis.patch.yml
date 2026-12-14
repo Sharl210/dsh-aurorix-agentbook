@@ -6,7 +6,7 @@
 #   home              DSH 家目录；留空取 $DSH_HOME 或 ~/.dsh。程序放 <home>/cache/dsh-aurorix-agentbook/bin
 #   root              留空固定为当前用户主目录下的 AgentsBook
 #   injectSection     可选的自定义协议段，默认关闭
-#   injectManual      授权边界和工具简表
+#   injectManual      用法建议和工具简表
 #   injectSnapshot    是否把分层快照注入运行时上下文
 #   residentLimit     每个常驻层条数限制，0 为只按总预算限制
 #   includeIndex      显式开启下三层标题与主题索引，默认仅条数和版本
