@@ -1,10 +1,28 @@
 # 维护文档
 
-## 1.18.0 当前契约
+## 1.19.0 当前契约
+
+1.19.0 随包提供 abook 1.10.0 的整库 ZIP 导出、融合和替换。命令属于 abook CLI；插件的模型工具白名单和两端界面不开放这两项整库操作。
+
+### 整库 ZIP 是 CLI 专用，模型侧一律拒绝
+
+`abook export --zip FILE [--root ROOT] [--json]` 与 `abook import --zip FILE --mode merge|replace [--root ROOT] [--json]` 只在命令行可用。守住三条，改代码时不要破：
+
+1. **`aurorix_abook` 的只读白名单不许放行这两条。** `lib/query.js` 的 `single` 集合没有 `export`/`import`，`memory` 子命令集合也没有 `export`，`zip`、`mode` 也不在 `flags`/`options` 里。任意一条被加进去，模型就能把整库导出成文件或覆盖用户库——这是本插件唯一能绕过「库根固定、只读查询」的口子。
+2. **不加面板按钮。** DSH Go 的面板与 Harness Web 页面都没有对应入口，`package.json` 的 `contributes` 不动。理由同上：一次误点就是整库替换。
+3. **不在插件进程里跑这两条。** `backend.raw()` 是通用直传通道，维护动作走它；但 ZIP 命令不进任何工具或面板动作，只由用户在终端执行。测试也不许对着真实库跑，要验先建临时库。
+
+### 更换随包后端时的验收
+
+1. 从 abook 的正式发行获取全部 15 个目标文件，与该版本下载清单逐一核对名称、大小和 SHA-256。更新 `vendor/SHA256SUMS` 后复核 npm 打包内容。
+2. 在独立的临时库中运行新二进制，以其自报版本和实际 ZIP 往返为准；缓存的 `VERSION` 记录的是插件版本，不能代替后端自报版本。
+3. 对照 `abook commands` 检查能力地图。`lib/capability.js` 记录 `export` 和 `import`，`lib/query.js` 不因此放宽模型工具的白名单。
+
+### 1.18.0 及更早的契约
 
 普通删除统一走 backend.deleteMemory。沿用 abook v1.9.7 的库锁，按唯一 ID 和修订核实记录与库内附件归属，移除后只认 memory read 的 NOT_FOUND。不调用旧软删除，不写回收站或备份，不提供恢复入口。旧版本遗留记录保持原样，不执行迁移删除。
 
-下面的章节记录历史版本。当前安装和使用以 README、CLI 与实际测试为准。插件内置 abook v1.9.7 的 15 个平台文件，按正式发行的 SHA-256 摘要核对，不再联网安装。保留独立的宿主与原生桥测试，运行前指定 DSH_GO_PLUGIN_KIT；用专属临时 HOME、DSH_HOME 和 ABOOK_ROOT，不接入个人库。
+下面的章节记录历史版本。当前安装和使用以 README、CLI 与实际测试为准。插件内置 abook v1.10.0 的 15 个平台文件，不再联网安装。`vendor/SHA256SUMS` 记的是与上游 v1.10.0 发行资产一致的摘要，**核对是人工一次性比对，仓库里没有代码在运行时校验它**（`sha256sum -c` 只能手动跑）；`ensureBackend()` 只比对缓存目录里的 `VERSION` 文本，而那文本就是包版本。保留独立的宿主与原生桥测试，运行前指定 DSH_GO_PLUGIN_KIT；用专属临时 HOME、DSH_HOME 和 ABOOK_ROOT，不接入个人库。
 
 模型按对话决定是否调用工具，运行时不检查授权话术、相邻消息或是否预演。批量调用传目标与 apply:true 即执行；省略 apply 是可选预演。旧主动写入、通用 shell、默认全标题和旧的 Web 定位方式均已停用。个人系统提示词、私人数据库、测试回执与发布凭据一律不入包。
 
@@ -140,6 +158,17 @@ npm view dsh-aurorix-agentbook version   # 应该是刚发的版本
 ---
 
 ## 四、变更日志
+
+### 1.19.0（2026-12-16）
+
+**换掉随包后端，并给 CLI 专用的整库 ZIP 补文档。** `vendor/` 的 15 个文件与 `SHA256SUMS` 整体换成已核对的 abook 1.10.0（`abook version` 自报 1.10.0，`sha256sum -c` 15/15 OK），能力地图补上 `export --zip` 与 `import` 两行以消除 drift。命令本身仍只属于后端 CLI：`export --zip` / `import --mode merge|replace` 的用法、包里有什么、清单校验与来源可信的区别、保险箱按原存储形式进包、merge 按内容与附件去重而不看标题、replace 整体替换且原库留在同级备份目录。
+
+明确三条边界并写进 README、CLI.md 与本文：不进 `aurorix_abook` 白名单、不加面板按钮、不在插件进程里跑。`query.js` 的只读集合与 `package.json` 的 `contributes` 一个字没改。
+
+**核对时发现的两件事，如实记在这里：**
+
+- 随包后端升级到 abook 1.10.0，能力地图补齐整库 ZIP 两条命令，但不增加模型工具权限或面板入口。
+- 仍然没有代码在运行时挡版本错配：仓库里没有校验 `vendor/SHA256SUMS` 的逻辑，`ensureBackend()` 也不读二进制自报的版本，`readInstalled()` 比对的是缓存里的 `VERSION` 文件，而那文件内容是包版本。所以「包版本升了、vendor 没换」这类错配不会报异常，只会按旧本事运行。要挡住它得加一条真检查（跑 `abook version` 比对期望值），本次没有做。
 
 ### 1.5.2（2026-12-01）
 

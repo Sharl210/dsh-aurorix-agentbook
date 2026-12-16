@@ -23,8 +23,26 @@ DSH Go 原生界面和 Harness Web 共用同一个本地记忆库。**不再因�
 
 每页默认 8 条，最多 20 条，无关参数自动忽略。每条记录单独核对修订，**不是整批事务**。部分失败先按 ID 核对，结果不明不自动重放。按执行回执的 `next_offset` 续页，可能仍为 0。工具参数示例见 [查询参考](CLI.md)。
 
+## 整库备份与迁移
+
+把整个库搬到另一台机器、或留一份离线备份，用 ZIP。**只有命令行能做**：面板上没有按钮，模型工具也调不到。先在 DSH 里用 `/memory backend` 看当前后端的绝对路径（包内 `vendor/abook-<平台>` 也有一份），下文用 `abook` 代指它。
+
+```sh
+abook export --zip ~/memory.zip                     # 导出整库
+abook import --zip ~/memory.zip --mode merge        # 融合：保留两边独有
+abook import --zip ~/memory.zip --mode replace      # 整体替换
+```
+
+- 导出六个普通平面、软删记录、附件、保险箱和库内迁移资料；不含本机二进制、Git 元数据、可重建的 `.index` 和进行中的事务。ZIP 不能写在库目录里，也不覆盖已有文件。
+- **`--mode` 必须写明，没有默认值。** 只给 `--zip` 不给 `--mode` 直接报用法错误，不会替你选。
+- `merge` 只按**内容与附件**判断是不是同一条：两边完全相同的归并成一条，标题相同而内容不同不归并；同一个 ID 却是不同内容算冲突，导入当场停下，原库一个字节都不动。`replace` 用归档整体替换库数据，**目标独有的记忆和凭据都会消失**。
+- 往已有库写入后，回执会给出保留的原库路径。先停止其他库操作再做人工回退；目标原来不存在时没有备份。这份备份不会自动清理。
+- ZIP 里带 SHA-256 清单，导入先校验：能发现文件损坏、被改写、多出来或对不上清单的条目，**但不能证明这个 ZIP 是谁做的**。ZIP 本身不加密，保险箱按库内原存储形式放进去，普通记忆和附件都是明文——拿到 ZIP 等于拿到整个库。只导入自己信得过的文件，ZIP 和原库备份都按秘密保管。
+- 这两条命令是 CLI 专用。`aurorix_abook` 只做只读查询，会拒绝它们；也不要指望面板代劳。
+
 ## 上下文和部署
 
 - 常驻 `soul`、`profile`、`explicit` 按字节预算载入；`rules`、`long_term`、`episodic` 默认只给计数和版本，具体内容按需读。在支持历史上下文的宿主，首次提供基线，之后只传变化，丢失基线时重建。已有对话里的历史文本不会因清库消失。
 - `includeIndex: true` 可恢复按需层的标题和主题索引。`injectManual` 为简短手册；`injectSnapshot` 控制快照。`maxContextBytes` 默认 96000；`residentLimit: 0` 只按总预算限制。`toolEnabled` 和 `commandEnabled` 分别控制工具和命令注册。
-- 本版 `dsh-aurorix-agentbook` 1.18.0，要求 Node.js ≥22.19。包内包含 [abook v1.9.7](https://github.com/Sharl210/abook/releases/tag/v1.9.7) 的 15 平台资产。不执行安装脚本，首次使用从包内复制匹配的后端，不写系统 PATH。默认库为 `~/AgentsBook`，可由宿主配置 `root`。原生功能依赖 DSH Go 桥；网页功能依赖宿主客户端槽位和同源服务。
+- 本版 `dsh-aurorix-agentbook` 1.19.0，要求 Node.js ≥22.19。包内包含 abook 的 15 平台资产。不执行安装脚本，首次使用从包内复制匹配的后端，不写系统 PATH。默认库为 `~/AgentsBook`，可由宿主配置 `root`。原生功能依赖 DSH Go 桥；网页功能依赖宿主客户端槽位和同源服务。
+- **后端版本**：本版随包提供 [abook 1.10.0](https://github.com/Sharl210/abook/releases/tag/v1.10.0)。如果在配置中指定了独立 `abookPath`，该路径优先，执行整库 ZIP 操作前请确认它也已升级。

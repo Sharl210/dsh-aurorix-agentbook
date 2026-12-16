@@ -595,6 +595,9 @@ test('工具：aurorix_attach 能挂上文件并读回', async () => {
 test('工具：没有通用 Shell，原生 CLI 不能从模型工具写入', async () => {
   const h = await host()
   assert.ok(!h.tools.has('aurorix_sh'))
+  for (const argv of [['export', '--zip', 'sample.zip'], ['import', '--zip', 'sample.zip', '--mode', 'replace'], ['memory', 'export', '--zip', 'sample.zip']]) {
+    assert.equal((await call(h.tools.get('aurorix_abook'), { argv })).code, 2, argv.join(' '))
+  }
   for (const argv of [['memory', 'write'], ['memory','delete'], ['memory','add'], ['memory','move-plane'], ['attach','rm'], ['vault','put'], ['init'], ['doctor','--fix'], ['--json','memory','write'], ['memory','list','--out=x'], ['memory','list','delete'], ['state','--root=x'], ['memory','list','--limit','--force']]) {
     assert.equal((await call(h.tools.get('aurorix_abook'), { argv })).code, 2, argv.join(' '))
   }

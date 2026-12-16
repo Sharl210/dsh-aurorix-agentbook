@@ -1,6 +1,6 @@
 {
   "name": "dsh-aurorix-agentbook",
-  "version": "1.18.0",
+  "version": "1.19.0",
   "description": "Aurorix 记忆库：按需召回、可选预演、永久删除，支持 DSH Go 与 Harness Web 双端浏览和编辑。",
   "type": "module",
   "main": "lib/index.js",
